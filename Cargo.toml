@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Extracted proxy engine (modules moved out in E1b; re-exported from crate root)
-rusty-conduit-engine = { git = "https://github.com/RustyConduit/rusty-conduit-engine", tag = "v0.8.0", default-features = false, features = ["cli-support", "import"] }
+rusty-conduit-engine = { git = "https://github.com/RustyConduit/rusty-conduit-engine", tag = "v0.8.1", default-features = false, features = ["cli-support", "import"] }
 
 # Async runtime & utilities
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "io-std"] }
@@ -25,7 +25,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 # Hot-Reload Watcher
 # Cross-platform file watching (`kqueue`, `inotify`, `ReadDirectoryChangesW`).
-notify = "6"
+notify = "9"
 
 # CLI, Config & Time
 clap = { version = "4", features = ["derive", "env"] }
@@ -41,7 +41,7 @@ libc = "0.2"
 
 [dev-dependencies]
 # Base64-encoded `.bak` backups and `Proxy-Authorization` headers in the integration tests.
-base64 = "0.22"
+base64 = "0.23"
 # Integration-test fixtures (origin servers, MITM/TLS clients, CA generation). The engine
 # owns the runtime HTTP/TLS stack; these stay pure-Rust (`ring` provider, no OpenSSL / aws-lc).
 bytes = "1"
