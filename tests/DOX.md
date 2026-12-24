@@ -8,6 +8,7 @@ Owns `tests/`. Behavior under test is owned by `../src/` (and the `rusty-conduit
 
 ## Local Contracts
 - Hermetic: no external network. Bind listeners on ephemeral loopback ports (`127.0.0.1:0`); use mock proxies and local echo / HTTP origins as sinks.
+- A test that needs a port number for later (free or closed) takes it from the counter in `free_port` / `closed_port`, never by binding `:0` and releasing it: a parallel test can be handed that port.
 - Hostnames under `.invalid` must never resolve; a successful dial to one proves the hostname was sent unresolved (remote DNS).
 - Scratch files go under `std::env::temp_dir()` with unique per-process names.
 - Binary-level tests run the built executable via `env!("CARGO_BIN_EXE_rusty-conduit-switch")`.
