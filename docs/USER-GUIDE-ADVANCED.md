@@ -314,6 +314,10 @@ bypass = ["<local>"]
 Sub-profiles may themselves be composite, but not in a cycle. `test-route` shows the
 resolution as `profile=split->web_proxy`.
 
+**WebSockets have no setting of their own.** Browsers send `ws://` and `wss://` to an HTTP
+proxy as `CONNECT`, which looks the same as HTTPS, so they use `https_proxy`, or
+`fallback_proxy` if that is unset. Over SOCKS they use `fallback_proxy`, like everything else.
+
 ---
 
 ## 5. Routing rules
@@ -482,7 +486,7 @@ rusty-conduit-switch validate --config config.toml
 | AirSwitch profile | Becomes |
 | :--- | :--- |
 | `DirectProfile` | The built-in `direct` profile |
-| `FixedProfile` | `[profiles.<slug>]` of type `http`, `https`, `socks5`, or `socks4a` (SOCKS4 is imported as `socks4a`, with a warning) with `username` / `password` from `auth` and `bypass` from `bypassList`. If `proxyForHttp` / `proxyForHttps` differ from `fallbackProxy`, a `composite` profile with `<slug>_http`, `<slug>_https`, and `<slug>_fallback` sub-profiles |
+| `FixedProfile` | `[profiles.<slug>]` of type `http`, `https`, `socks5`, or `socks4a` (SOCKS4 is imported as `socks4a`, with a warning) with `username` / `password` from `auth` and `bypass` from `bypassList`. If `proxyForHttp` / `proxyForHttps` differ from `fallbackProxy`, a `composite` profile with `<slug>_http`, `<slug>_https`, and `<slug>_fallback` sub-profiles. `proxyForWs` is ignored; see [WebSocket proxies](#websocket-proxies) |
 | `SwitchProfile` | `[routing]` rules and `default`. Rules pointing at another SwitchProfile, VirtualProfile, or rule list are flattened in evaluation order: the outer condition is ANDed into each nested rule, followed by a rule for the nested profile's default. Cycles are an error |
 | `VirtualProfile` | Its `defaultProfileName` target |
 | `SwitchyRuleListProfile` / `AutoProxyRuleListProfile` | Rules parsed from the inline `ruleList` text (Switchy and AutoProxy formats). Remote `sourceUrl` lists are never downloaded; a warning says so |
@@ -501,6 +505,20 @@ rusty-conduit-switch validate --config config.toml
 | `TimeCondition` | `time = ["HH:00-HH:59"]` |
 | `TrueCondition` | `match_all = true` |
 | `FalseCondition` | `disabled = true` |
+
+### WebSocket proxies
+
+AirSwitch can send WebSockets (`ws://` and `wss://`) to a different proxy than HTTPS. This
+server cannot tell the two apart (see [Composite profiles](#composite-profiles)), so for
+clients that use it as an HTTP proxy, an imported profile can differ from AirSwitch:
+
+| In the backup | AirSwitch sends WebSockets to | The imported profile sends them to |
+| :--- | :--- | :--- |
+| `proxyForWs` is set | `proxyForWs` | `proxyForHttps`, or `fallbackProxy` if that is unset, or `direct` if both are. A warning says so, unless it is the same proxy |
+| `proxyForWs` is not set, and `proxyForHttps` differs from `fallbackProxy` | Usually `fallbackProxy` | `proxyForHttps`, without a warning |
+
+If certain sites need another proxy for their WebSockets, add a rule for their hosts. It
+applies to all traffic to those hosts, not only WebSockets.
 
 ### Names, comments, and warnings
 
