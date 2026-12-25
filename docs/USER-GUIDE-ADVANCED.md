@@ -49,8 +49,9 @@ environment variables accept `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`
 | `--tcp-keepalive <DURATION>` | `RUSTY_CONDUIT_SWITCH_TCP_KEEPALIVE` | `tcp_keepalive` | `60s` | Yes | Idle time before TCP keepalive probes start on client and upstream sockets (`0` disables) |
 | `--tcp-keepalive-interval <DURATION>` | `RUSTY_CONDUIT_SWITCH_TCP_KEEPALIVE_INTERVAL` | `tcp_keepalive_interval` | `10s` | Yes | Time between unanswered TCP keepalive probes |
 | `--tcp-keepalive-retries <N>` | `RUSTY_CONDUIT_SWITCH_TCP_KEEPALIVE_RETRIES` | `tcp_keepalive_retries` | `5` | Yes | Unanswered TCP keepalive probes before the connection is closed |
-| `--allow <RULE>` | `RUSTY_CONDUIT_SWITCH_ALLOW` | `allow` | *(none)* | Yes | Destination allowlist; when combined with `--block`, serves as exceptions to the blocklist |
+| `--allow <RULE>` | `RUSTY_CONDUIT_SWITCH_ALLOW` | `allow` | *(none)* | Yes | Destination allowlist; when combined with `--block` or `--block-list`, serves as exceptions to the blocklist |
 | `--block <RULE>` | `RUSTY_CONDUIT_SWITCH_BLOCK` | `block` | *(none)* | Yes | Destination blocklist; combine with `--allow` to carve out exceptions |
+| `--block-list <PATH>` | `RUSTY_CONDUIT_SWITCH_BLOCK_LIST` | `block_lists` | *(none)* | Yes | Blocklist file (domain list, hosts file, or AdGuard DNS filter), re-read when it changes; repeatable or comma-separated, at most 32; CLI/env replaces the TOML list |
 | `--mitm-ca-cert <PATH>` | `RUSTY_CONDUIT_SWITCH_MITM_CA_CERT` | `mitm.ca_cert` | *(none)* | No | Path to PEM-encoded CA certificate (enables MITM with `--mitm-ca-key`) |
 | `--mitm-ca-key <PATH>` | `RUSTY_CONDUIT_SWITCH_MITM_CA_KEY` | `mitm.ca_key` | *(none)* | No | Path to PEM-encoded CA private key |
 | `--mitm-ca-p12 <PATH>` | `RUSTY_CONDUIT_SWITCH_MITM_CA_P12` | `mitm.ca_p12` | *(none)* | No | Path to PKCS#12 (`.p12`/`.pfx`) CA bundle (enables MITM) |
@@ -74,6 +75,33 @@ FQDN, or a `*.domain` wildcard. Repeat the flag or separate entries with commas
 target gets `403 Forbidden` (HTTP) or a SOCKS rejection, and the log shows
 `status=denied_by_filter`. When both `--allow` and `--block` are set, `--block` denies matching
 destinations while `--allow` carves out exceptions to the blocklist.
+
+**Blocklist files (`--block-list`).** Each file is a downloaded list of host names to refuse, for
+example against ads, trackers, and malware. For one or a few domains, a `--block` rule is still
+the simplest way.
+
+- **Formats:** plain domain lists, hosts files, and AdGuard DNS filter lists. A name in a plain
+  domain list or an AdGuard rule also blocks its subdomains; a hosts file blocks only the exact
+  names it lists.
+- **Effect:** a listed host gets `403 Forbidden` (HTTP) or a SOCKS rejection before any DNS
+  lookup and before any routing rule. The log names the list that blocked it.
+- **Exceptions:** `--allow` rules are exceptions to the lists. Only host-name rules work for this;
+  IP and CIDR rules do not.
+- **Updates:** the server never downloads a list; replace the file yourself, for example with a
+  scheduled job. It checks the files every 60 seconds, and at once on `SIGHUP` with `--config`.
+- **Problems:** a missing or broken file is logged and never stops the server. A list that was
+  already loaded keeps its last good entries.
+- **Paths** are used as written, so a relative path starts at the server's working directory.
+
+> **Warning:** `--allow` without `--block` is an allowlist: every other destination is refused.
+> Together with a blocklist file, `--allow` holds **only exceptions**, and every other destination
+> is allowed unless a list or a `--block` rule refuses it. If `--allow` is set without `--block`,
+> the server logs a `NOTICE` about this at startup, and on a reload that causes it.
+
+Blocklists cover only clients that use the proxy. A client that resolves names itself and sends an
+IP address is not covered (with SOCKS, use `socks5h://`). They block whole hosts, so ads served
+from a site's own domain still appear. The [blocklists guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md)
+of the RustyConduit series has more on choosing and updating lists.
 
 **Passphrases.** `--mitm-ca-passphrase` on the command line can show up in process listings
 and shell history, and the server prints a `NOTICE` when you use it. Prefer
@@ -134,8 +162,9 @@ as URL rules that cannot match some traffic, are printed too.
 It also checks the files and variables the config names, as startup would: it resolves every
 upstream password (a `password_env` variable must be set and a `password_file` readable), loads
 the MITM CA (files, passphrase, validity, and that the key matches the certificate), checks
-that each log file can be opened, without creating it, and reads the `--error-page` template
-(the error names the path). It prints the open-file `NOTICE` startup
+that each log file can be opened, without creating it, checks that every blocklist file can be
+read and has usable entries (at startup, a bad one is only logged), and reads the `--error-page`
+template (the error names the path). It prints the open-file `NOTICE` startup
 would log, too.
 
 `--settings-only` skips those checks, for checking a config away from the host it runs on, for
@@ -167,7 +196,8 @@ target=10.1.2.3:443 inbound=http table=[routing] rule=rfc1918-to-corp profile=co
 - `bypass_mitm=true` is appended when the matched rule sets `bypass_mitm = true`. With MITM
   on, an HTTP-inbound target matching `--mitm-bypass-host` gets a `note:` line instead.
 - No DNS lookup happens unless a rule opts in with `resolve_dns = true`.
-- A target rejected by the global filter prints `status=denied_by_filter`.
+- A target rejected by the global filter or a blocklist prints `status=denied_by_filter`; for a
+  blocklist, the reason names the list. An unusable blocklist file prints a `warning:` on stderr.
 
 ### `import-airswitch`
 
@@ -201,8 +231,10 @@ tcp_keepalive = "60s"
 tcp_keepalive_interval = "10s"
 tcp_keepalive_retries = 5
 
-# allow = ["*.example.com", "10.0.0.0/8"]   # allowlist, or exceptions when combined with block
+# allow = ["*.example.com", "10.0.0.0/8"]   # allowlist, or exceptions with block or block_lists
 block = ["*.ads.example"]
+# Blocklist files; allow then holds only exceptions, never an allowlist:
+# block_lists = ["/etc/rusty-conduit-switch/lists/pro.txt"]
 
 [mitm]                                     # MITM is on only when a CA is configured
 # ca_cert = "/etc/rusty-conduit-switch/ca.pem"
@@ -325,13 +357,15 @@ proxy as `CONNECT`, which looks the same as HTTPS, so they use `https_proxy`, or
 ### How a connection is routed
 
 1. **Global filter.** If top-level `allow` / `block` (or `--allow` / `--block`) is set, it is checked first.
-2. **Table selection.** HTTP/HTTPS connections use `[routing.http]` if present, SOCKS
+2. **Blocklists.** If `block_lists` (or `--block-list`) is set, a listed host is refused here,
+   unless an `allow` rule excepts it.
+3. **Table selection.** HTTP/HTTPS connections use `[routing.http]` if present, SOCKS
    connections use `[routing.socks]` if present, and everything else uses the unified
    `[routing]` table.
-3. **Rules, top to bottom.** The first matching rule wins. Within one rule, **every** field
+4. **Rules, top to bottom.** The first matching rule wins. Within one rule, **every** field
    must match (AND). Within one field, **any** listed value may match (OR).
-4. **Default.** If no rule matches, the table's `default` applies (`"direct"` unless set).
-5. **Profile resolution.** If the chosen profile has a `bypass` list that matches, the
+5. **Default.** If no rule matches, the table's `default` applies (`"direct"` unless set).
+6. **Profile resolution.** If the chosen profile has a `bypass` list that matches, the
    connection goes `direct`. Composite profiles pick a sub-profile by scheme.
 
 ### Conditions
@@ -446,8 +480,9 @@ started with, and fully validates the result (including self-loops) before anyth
   stays active. A bad save never stops the server.
 
 **Reloaded live:** `[profiles.*]`, `[routing]` (rules, defaults, split tables,
-`resolve_dns`), `allow`, `block`, `connect_timeout`, `tcp_keepalive`,
-`tcp_keepalive_interval`, and `tcp_keepalive_retries`.
+`resolve_dns`), `allow`, `block`, `block_lists`, `connect_timeout`, `tcp_keepalive`,
+`tcp_keepalive_interval`, and `tcp_keepalive_retries`. A reload also re-reads blocklist files that
+changed; without one, they are checked every 60 seconds.
 
 **Need a restart:** `bind`, `http_port`, `socks_port`, `max_connections`, `watch_config`,
 `watch_debounce`, `mitm.*` (including `mitm.insecure`, `mitm.insecure_hosts`, and
@@ -647,9 +682,9 @@ that way.
 ## 13. Custom proxy error pages
 
 When `rusty-conduit-switch` itself answers an HTTP request with an error, it sends an HTML
-page. Examples: a malformed request (`400`), a destination denied by `--allow` / `--block` or
-routed to the `block` target (`403`), an upstream it cannot reach or verify (`502`), and a
-timeout (`504`). By default this is a small, unbranded built-in page. Replace it with your own
+page. Examples: a malformed request (`400`), a destination denied by `--allow` / `--block` /
+`--block-list` or routed to the `block` target (`403`), an upstream it cannot reach or verify
+(`502`), and a timeout (`504`). By default this is a small, unbranded built-in page. Replace it with your own
 template:
 
 ```sh

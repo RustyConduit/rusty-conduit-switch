@@ -38,6 +38,10 @@ use config::{CliInput, Command, Config, ConfigError, Inbound};
 use http::ErrorPageTemplate;
 use logging::{AccessLogConfig, AccessLogger, LogLevel, Logger};
 use router::{ParsedTarget, RouteRequest, Router};
+use rusty_conduit_engine::blocklist::BlocklistError;
+use rusty_conduit_engine::cli_support::blocklists::{
+    check_files, BlocklistFiles, REFRESH_INTERVAL,
+};
 #[cfg(test)]
 use server::StubHandlers;
 use server::{EngineHandlers, ProtocolHandlers, RoutingState, Server, SharedRouting};
@@ -80,6 +84,18 @@ pub fn all_notices(cfg: &Config, router: &Router) -> Vec<String> {
     out
 }
 
+/// Read the `--block-list` files, or return `None` when there are none. A file that cannot be
+/// used is logged, not returned as an error. Does not start the refresh task. Blocking.
+pub fn load_block_lists(
+    cfg: &Config,
+    logger: &Logger,
+) -> Result<Option<Arc<BlocklistFiles>>, BlocklistError> {
+    if cfg.block_lists.is_empty() {
+        return Ok(None);
+    }
+    BlocklistFiles::load(&cfg.block_lists, logger).map(Some)
+}
+
 /// Run the proxy server with an already-validated configuration and the [`Router`]
 /// compiled from it (see [`load_config`]). `cli` is the CLI/env
 /// input `cfg` was merged from; it is re-applied over the file on every hot-reload. Returns
@@ -108,8 +124,24 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
     };
 
     let dialer_opts = upstream::DialerOptions::default();
-    let routing = match RoutingState::from_router(router, &cfg.routing_input(), dialer_opts.clone())
-    {
+    let block_lists = match load_block_lists(&cfg, &logger) {
+        Ok(files) => files,
+        Err(e) => {
+            logger.fatal(format!("config invalid: {}", ConfigError::BlockLists(e)));
+            let _ = access.shutdown().await;
+            logger.flush();
+            return ExitCode::from(EXIT_FATAL);
+        }
+    };
+    let input = cfg.routing_input_with(block_lists.as_deref());
+    // `load_config` compiled the router without the lists.
+    let router = match &block_lists {
+        Some(_) => cfg.compile_with(&input).map_err(|e| e.to_string()),
+        None => Ok(router),
+    };
+    let routing = match router.and_then(|router| {
+        RoutingState::from_router(router, &input, dialer_opts.clone()).map_err(|e| e.to_string())
+    }) {
         Ok(r) => r.shared(),
         Err(e) => {
             logger.fatal(format!("config invalid: {e}"));
@@ -118,6 +150,11 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
             return ExitCode::from(EXIT_FATAL);
         }
     };
+    // It holds the lists, which a reload may replace.
+    drop(input);
+    if let Some(files) = &block_lists {
+        files.spawn_refresh(REFRESH_INTERVAL, logger.clone());
+    }
     let mitm_state = match mitm::MitmState::from_options(&cfg.mitm_options()) {
         Ok(m) => m,
         Err(e) => {
@@ -165,14 +202,18 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
     for (role, addr) in server.listeners() {
         logger.info(format!("{role} proxy listening on {addr}"));
     }
+    // The reloader owns the blocklist files, whose refresh task runs only while they live. Keep
+    // it until `run` returns: without `--config`, no reload task holds it.
+    let reloader = Arc::new(reload::Reloader::new(
+        routing,
+        cli,
+        cfg.clone(),
+        block_lists,
+        dialer_opts,
+        logger.clone(),
+    ));
     let reload_tasks = start_reload_triggers(
-        Arc::new(reload::Reloader::new(
-            routing,
-            cli,
-            cfg.clone(),
-            dialer_opts,
-            logger.clone(),
-        )),
+        Arc::clone(&reloader),
         &cfg,
         server.shutdown_token(),
         &logger,
@@ -285,14 +326,19 @@ fn load_subcommand_config(
 
 /// `validate --config <PATH>`: exit 0 when the configuration is valid, 1 otherwise.
 /// The offline checks startup would fail on (see [`preflight`]), in startup order: the
-/// access logs, the routing state (which resolves every upstream password), the MITM CA, and
-/// the `--error-page` template.
+/// access logs, the blocklist files (a bad one does not stop the proxy, but is reported here),
+/// the routing state (which resolves every upstream password), the MITM CA, and the
+/// `--error-page` template.
 pub fn preflight_checks(cfg: &Config, router: Router) -> Result<(), String> {
     if let Some(path) = &cfg.http_access_log {
         preflight::check_log_path("--http-access-log", path)?;
     }
     if let Some(path) = &cfg.socks_log {
         preflight::check_log_path("--socks-log", path)?;
+    }
+    let bad_lists = check_files(&cfg.block_lists);
+    if !bad_lists.is_empty() {
+        return Err(bad_lists.join("; "));
     }
     RoutingState::from_router(
         router,
@@ -353,6 +399,23 @@ pub fn cmd_validate(cli: CliInput, out: &mut dyn Write, err: &mut dyn Write) -> 
     }
 }
 
+/// `router` compiled again with the `--block-list` files, if there are any. Files that cannot
+/// be used become warnings on `err`, because they do not stop the proxy either.
+fn compile_with_block_lists(
+    cfg: &Config,
+    router: Router,
+    err: &mut dyn Write,
+) -> Result<Router, ConfigError> {
+    let quiet = Logger::stderr(LogLevel::Quiet);
+    let Some(files) = load_block_lists(cfg, &quiet).map_err(ConfigError::BlockLists)? else {
+        return Ok(router);
+    };
+    for message in check_files(&cfg.block_lists) {
+        let _ = writeln!(err, "warning: {message}");
+    }
+    cfg.compile_with(&cfg.routing_input_with(Some(&files)))
+}
+
 /// `test-route [--inbound http|socks] <TARGET>`: dry-run the routing decision.
 ///
 /// The target is `HOST`, `HOST:PORT` (port defaults to 80), `[V6]:PORT`, or a full
@@ -378,6 +441,14 @@ pub fn cmd_test_route(
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(err, "invalid target: {e}");
+            return EXIT_FATAL;
+        }
+    };
+
+    let router = match compile_with_block_lists(&cfg, router, err) {
+        Ok(router) => router,
+        Err(e) => {
+            let _ = writeln!(err, "config invalid: {e}");
             return EXIT_FATAL;
         }
     };
@@ -588,6 +659,97 @@ mod tests {
             .contains("requires --config"));
         std::fs::remove_file(good).ok();
         std::fs::remove_file(bad).ok();
+    }
+
+    /// A blocklist file in the temp folder; its name is unique to `name` and this process.
+    fn temp_list(name: &str, text: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("rcs-lib-{name}-{}.txt", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn file_name(path: &std::path::Path) -> &str {
+        path.file_name().unwrap().to_str().unwrap()
+    }
+
+    #[test]
+    fn validate_checks_block_lists_unless_settings_only() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let good = temp_list("validate-good", "ads.example.com\n");
+        let empty = temp_list("validate-empty", "# nothing\n");
+        let missing = std::env::temp_dir().join("rcs-lib-validate-missing.txt");
+        let validate = |lists: &[&std::path::Path], extra: &[&str]| {
+            let cfg = temp_toml("block-lists", &format!("block_lists = {lists:?}\n"));
+            let mut args = vec!["validate", "--config", cfg.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = cmd_validate(cli(&args), &mut out, &mut err);
+            std::fs::remove_file(cfg).ok();
+            (code, String::from_utf8(err).unwrap())
+        };
+
+        assert_eq!(validate(&[&good], &[]), (0, String::new()));
+        let (code, err) = validate(&[&missing, &good, &empty], &[]);
+        assert_eq!(code, EXIT_FATAL);
+        assert!(err.starts_with("config invalid: "), "{err}");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+        assert!(err.contains(&empty.display().to_string()), "{err}");
+        assert!(err.contains("; "), "{err}");
+        assert!(!err.contains(file_name(&good)), "{err}");
+        assert_eq!(
+            validate(&[&missing], &["--settings-only"]),
+            (0, String::new())
+        );
+        std::fs::remove_file(good).ok();
+        std::fs::remove_file(empty).ok();
+    }
+
+    #[test]
+    fn test_route_applies_block_lists() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let list = temp_list("route", "example.com\n");
+        let missing = std::env::temp_dir().join("rcs-lib-route-missing.txt");
+        let cfg = temp_toml(
+            "route-lists",
+            &format!(
+                "allow = [\"ok.example.com\"]\nblock_lists = {list:?}\n",
+                list = [&list]
+            ),
+        );
+        let route = |target: &str, extra: &[&str]| {
+            let mut args = vec!["--config", cfg.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&["test-route", target]);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = cmd_test_route(cli(&args), Inbound::Http, target, &mut out, &mut err);
+            let text = |bytes| String::from_utf8(bytes).unwrap();
+            (code, text(out), text(err))
+        };
+
+        let (code, out, err) = route("ads.example.com:443", &[]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(
+            out.contains("status=denied_by_filter") && out.contains(file_name(&list)),
+            "{out}"
+        );
+        for target in ["ok.example.com:443", "other.example.org:443"] {
+            let (code, out, err) = route(target, &[]);
+            assert_eq!((code, err.as_str()), (0, ""));
+            assert!(out.contains("profile=direct"), "{out}");
+        }
+
+        let (code, out, err) = route(
+            "ads.example.com:443",
+            &["--block-list", missing.to_str().unwrap()],
+        );
+        assert_eq!(code, 0);
+        assert!(out.contains("profile=direct"), "{out}");
+        assert!(
+            err.starts_with("warning: ") && err.contains(&missing.display().to_string()),
+            "{err}"
+        );
+        std::fs::remove_file(cfg).ok();
+        std::fs::remove_file(list).ok();
     }
 
     #[test]

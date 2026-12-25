@@ -21,6 +21,10 @@
 //! against the active listener addresses — and compiled. Any error is logged at `ERROR` and
 //! the previous snapshot stays active; on success the new snapshot is stored atomically with
 //! `config_generation + 1`.
+//!
+//! Blocklist files (`block_lists`) are reloadable. With the same paths, a reload keeps the
+//! loaded lists and re-reads changed files at once; with other paths, it loads the new files
+//! and the old ones are dropped with the old configuration.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -35,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{CliInput, Config, ConfigError, FileConfig};
 use crate::logging::Logger;
 use crate::upstream::DialerOptions;
+use rusty_conduit_engine::cli_support::blocklists::{BlocklistFiles, REFRESH_INTERVAL};
 
 // E2: the routing/upstream snapshot type (`RuntimeConfig` == engine `RoutingState`) and its
 // setup error now live in `rusty-conduit-engine`; the switch re-exports the aliases so the
@@ -189,6 +194,13 @@ pub struct ReloadSummary {
     pub ignored: Vec<&'static str>,
 }
 
+/// What the active snapshot was built from.
+struct Active {
+    cfg: Config,
+    /// The loaded `cfg.block_lists`. Their refresh task ends when the last `Arc` is gone.
+    block_lists: Option<Arc<BlocklistFiles>>,
+}
+
 /// Re-reads `--config`, validates, and atomically swaps the [`SharedRuntime`].
 pub struct Reloader {
     shared: SharedRuntime,
@@ -197,7 +209,7 @@ pub struct Reloader {
     opts: DialerOptions,
     logger: Logger,
     /// The configuration behind the active snapshot; the lock also serialises reloads.
-    active: Mutex<Config>,
+    active: Mutex<Active>,
 }
 
 impl fmt::Debug for Reloader {
@@ -212,11 +224,14 @@ impl fmt::Debug for Reloader {
 impl Reloader {
     /// A reloader for the running `active` configuration (which produced the current
     /// snapshot in `shared`). `cli` is the startup CLI/env input, re-applied over the file
-    /// on every reload; `opts` are the base dialer options used at startup.
+    /// on every reload; `opts` are the base dialer options used at startup. `block_lists` are
+    /// the loaded files of `active` (see [`crate::load_block_lists`]); their refresh task ends
+    /// with this reloader unless the caller keeps another `Arc`.
     pub fn new(
         shared: SharedRuntime,
         cli: CliInput,
         active: Config,
+        block_lists: Option<Arc<BlocklistFiles>>,
         opts: DialerOptions,
         logger: Logger,
     ) -> Self {
@@ -226,7 +241,10 @@ impl Reloader {
             cli,
             opts,
             logger,
-            active: Mutex::new(active),
+            active: Mutex::new(Active {
+                cfg: active,
+                block_lists,
+            }),
         }
     }
 
@@ -252,7 +270,7 @@ impl Reloader {
     pub fn reload_once(&self, trigger: ReloadTrigger) -> Result<ReloadSummary, ReloadError> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         match self.prepare(&active) {
-            Ok((cfg, runtime, ignored)) => {
+            Ok((next, runtime, ignored)) => {
                 let previous = self.shared.load();
                 let generation = previous.config_generation + 1;
                 // Carry the live traffic counters across the swap, dropping those of rules and
@@ -263,17 +281,32 @@ impl Reloader {
                 drop(previous);
                 let summary = ReloadSummary {
                     generation,
-                    profiles: cfg.profiles_with_builtins().len(),
-                    rules: cfg.routing.rule_count(),
+                    profiles: next.cfg.profiles_with_builtins().len(),
+                    rules: next.cfg.routing.rule_count(),
                     ignored,
                 };
                 self.shared.store(Arc::new(runtime));
-                *active = cfg;
+                // For example, a first blocklist file turns an allowlist into exceptions.
+                let known_notices = active.cfg.notices();
+                let same_lists = active.cfg.block_lists == next.cfg.block_lists;
+                *active = next;
+                if let Some(files) = &active.block_lists {
+                    if same_lists {
+                        files.refresh(&self.logger);
+                    } else if tokio::runtime::Handle::try_current().is_ok() {
+                        files.spawn_refresh(REFRESH_INTERVAL, self.logger.clone());
+                    }
+                }
                 if !summary.ignored.is_empty() {
                     self.logger.info(format!(
                         "config reload: changes to non-reloadable fields ignored until restart: {}",
                         summary.ignored.join(", ")
                     ));
+                }
+                for notice in active.cfg.notices() {
+                    if !known_notices.contains(&notice) {
+                        self.logger.info(notice);
+                    }
                 }
                 self.logger.info(format!(
                     "config reloaded generation={} profiles={} rules={} ({trigger})",
@@ -294,17 +327,22 @@ impl Reloader {
     /// Steps 1-3 of validate-before-swap: everything except the store.
     fn prepare(
         &self,
-        active: &Config,
-    ) -> Result<(Config, RuntimeConfig, Vec<&'static str>), ReloadError> {
+        active: &Active,
+    ) -> Result<(Active, RuntimeConfig, Vec<&'static str>), ReloadError> {
         let path = self.path.as_ref().ok_or(ReloadError::NoConfigPath)?;
         let file = FileConfig::load(path)?;
         let merged = Config::merge(self.cli.clone(), Some(file))?;
-        let ignored = non_reloadable_changes(active, &merged);
-        let cfg = pin_non_reloadable(active, merged);
-        let input = cfg.routing_input();
+        let ignored = non_reloadable_changes(&active.cfg, &merged);
+        let cfg = pin_non_reloadable(&active.cfg, merged);
+        let block_lists = if cfg.block_lists == active.cfg.block_lists {
+            active.block_lists.clone()
+        } else {
+            crate::load_block_lists(&cfg, &self.logger).map_err(ConfigError::BlockLists)?
+        };
+        let input = cfg.routing_input_with(block_lists.as_deref());
         let router = cfg.compile_with(&input)?;
         let runtime = RoutingState::from_router(router, &input, self.opts.clone())?;
-        Ok((cfg, runtime, ignored))
+        Ok((Active { cfg, block_lists }, runtime, ignored))
     }
 
     /// Run [`Reloader::reload_once`] on the blocking pool (it reads files and compiles).
@@ -479,13 +517,15 @@ mod tests {
         };
         let cfg = Config::from_cli(cli.clone()).unwrap();
         cfg.validate().unwrap();
-        let shared = RoutingState::from_input(&cfg.routing_input(), DialerOptions::default())
-            .unwrap()
-            .shared();
         let cap = Captured::default();
         let logger = Logger::with_writer(LogLevel::Info, Box::new(cap.clone()));
+        let lists = crate::load_block_lists(&cfg, &logger).unwrap();
+        let input = cfg.routing_input_with(lists.as_deref());
+        let shared = RoutingState::from_input(&input, DialerOptions::default())
+            .unwrap()
+            .shared();
         (
-            Reloader::new(shared, cli, cfg, DialerOptions::default(), logger),
+            Reloader::new(shared, cli, cfg, lists, DialerOptions::default(), logger),
             path,
             cap,
         )
@@ -636,8 +676,8 @@ mod tests {
         );
         // Pinned: the running config keeps strict upstream verification.
         let active = r.active.lock().unwrap();
-        assert!(!active.mitm_insecure);
-        assert!(active.mitm_insecure_hosts.is_empty());
+        assert!(!active.cfg.mitm_insecure);
+        assert!(active.cfg.mitm_insecure_hosts.is_empty());
     }
 
     #[test]
@@ -652,7 +692,7 @@ mod tests {
             cap.text()
         );
         // Pinned: the running config keeps the error page it started with.
-        assert_eq!(r.active.lock().unwrap().error_page, None);
+        assert_eq!(r.active.lock().unwrap().cfg.error_page, None);
     }
 
     #[test]
@@ -736,6 +776,7 @@ mod tests {
             shared,
             CliInput::default(),
             cfg,
+            None,
             DialerOptions::default(),
             Logger::with_writer(LogLevel::Quiet, Box::new(std::io::sink())),
         ));
@@ -767,7 +808,7 @@ mod tests {
         );
         // Pinned: the running config keeps an empty bypass list.
         let active = r.active.lock().unwrap();
-        assert!(active.mitm_bypass_hosts.is_empty());
+        assert!(active.cfg.mitm_bypass_hosts.is_empty());
     }
 
     #[test]
@@ -777,6 +818,128 @@ mod tests {
         let s = r.reload_once(ReloadTrigger::Manual).unwrap();
         assert!(s.ignored.is_empty(), "{:?}", s.ignored);
         let active = r.active.lock().unwrap();
-        assert!(active.routing.rules[0].bypass_mitm);
+        assert!(active.cfg.routing.rules[0].bypass_mitm);
+    }
+
+    // ---- Blocklist files ----
+
+    /// Whether the active snapshot's filter or lists refuse `host`.
+    fn denied(r: &Reloader, host: &str) -> bool {
+        let req = crate::router::RouteRequest::new(crate::config::Inbound::Http, host, 443);
+        r.shared().load_full().router.route(&req).is_err()
+    }
+
+    fn active_lists(r: &Reloader) -> Option<Arc<BlocklistFiles>> {
+        r.active.lock().unwrap().block_lists.clone()
+    }
+
+    /// `BASE` with `head` and these list files; the files are paths next to the config.
+    fn with_lists(head: &str, lists: &[&Path]) -> String {
+        format!("{head}block_lists = {lists:?}\n{BASE}")
+    }
+
+    /// Write a list file into the folder of the test `name`.
+    fn list_file(name: &str, file: &str, text: &str) -> PathBuf {
+        let path = temp_path(name).with_file_name(file);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn reload_keeps_unchanged_block_lists_and_rereads_their_files() {
+        let list = list_file("lists-same", "ads.txt", "ads.example.com\n");
+        let text = with_lists("", &[&list]);
+        let (r, path, _cap) = reloader("lists-same", &text, &[]);
+        let files = active_lists(&r).unwrap();
+        assert!(denied(&r, "x.ads.example.com"));
+
+        std::fs::write(&path, text.replace("a.example", "b.example")).unwrap();
+        let s = r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+        assert_eq!(route_profile(&r, "b.example"), "corp");
+        assert!(denied(&r, "x.ads.example.com"));
+        assert!(Arc::ptr_eq(&files, &active_lists(&r).unwrap()));
+
+        // A changed list file applies with the reload, without waiting for the refresh task.
+        assert!(!denied(&r, "new.example.com"));
+        std::fs::write(&list, "ads.example.com\nnew.example.com\n").unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(denied(&r, "new.example.com"));
+        assert!(Arc::ptr_eq(&files, &active_lists(&r).unwrap()));
+    }
+
+    #[test]
+    fn reload_replaces_changed_block_lists() {
+        let one = list_file("lists-changed", "one.txt", "one.example.com\n");
+        let two = list_file("lists-changed", "two.txt", "two.example.com\n");
+        let (r, path, _cap) = reloader("lists-changed", &with_lists("", &[&one]), &[]);
+        let old = Arc::downgrade(&active_lists(&r).unwrap());
+        assert!(denied(&r, "one.example.com") && !denied(&r, "two.example.com"));
+
+        std::fs::write(&path, with_lists("", &[&two])).unwrap();
+        let s = r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+        assert!(!denied(&r, "one.example.com") && denied(&r, "two.example.com"));
+        assert_eq!(active_lists(&r).unwrap().paths(), [two]);
+        // Nothing else holds the old files, so their refresh task ends.
+        assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn emptied_block_lists_end_blocking_and_restore_the_allowlist() {
+        let list = list_file("lists-emptied", "ads.txt", "example.com\n");
+        let allow = "allow = [\"ok.example.com\"]\n";
+        let (r, path, _cap) = reloader("lists-emptied", &with_lists(allow, &[&list]), &[]);
+        assert!(denied(&r, "ads.example.com"));
+        assert!(!denied(&r, "ok.example.com") && !denied(&r, "other.example"));
+
+        // `allow` alone is an allowlist.
+        std::fs::write(&path, with_lists(allow, &[])).unwrap();
+        let s = r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+        assert!(active_lists(&r).is_none());
+        assert!(!denied(&r, "ok.example.com") && denied(&r, "other.example"));
+
+        // Without `allow` either, nothing is refused.
+        std::fs::write(&path, BASE).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(!denied(&r, "ads.example.com") && !denied(&r, "other.example"));
+    }
+
+    #[test]
+    fn reload_says_once_that_an_allowlist_became_exceptions() {
+        const NOTICE: &str = "--allow rules are exceptions to the blocklists";
+        let list = list_file("lists-notice", "ads.txt", "ads.example.com\n");
+        let allow = "allow = [\"ok.example.com\"]\n";
+        let (r, path, cap) = reloader("lists-notice", &format!("{allow}{BASE}"), &[]);
+        assert!(denied(&r, "other.example"));
+
+        std::fs::write(&path, with_lists(allow, &[&list])).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(!denied(&r, "other.example"));
+        assert_eq!(cap.text().matches(NOTICE).count(), 1, "{}", cap.text());
+
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert_eq!(cap.text().matches(NOTICE).count(), 1, "{}", cap.text());
+    }
+
+    #[test]
+    fn rejected_reload_keeps_the_old_block_lists() {
+        let one = list_file("lists-rejected", "one.txt", "one.example.com\n");
+        let two = list_file("lists-rejected", "two.txt", "two.example.com\n");
+        let (r, path, _cap) = reloader("lists-rejected", &with_lists("", &[&one]), &[]);
+        let files = active_lists(&r).unwrap();
+        let bad_target = with_lists("", &[&two]).replace("\"corp\"", "\"missing\"");
+        let too_many = with_lists("", &vec![two.as_path(); 33]);
+        for text in [bad_target, too_many] {
+            std::fs::write(&path, text).unwrap();
+            assert!(matches!(
+                r.reload_once(ReloadTrigger::Manual),
+                Err(ReloadError::Config(_))
+            ));
+            assert_eq!(r.generation(), 0);
+            assert!(denied(&r, "one.example.com") && !denied(&r, "two.example.com"));
+            assert!(Arc::ptr_eq(&files, &active_lists(&r).unwrap()));
+        }
     }
 }

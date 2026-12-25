@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Extracted proxy engine (modules moved out in E1b; re-exported from crate root)
-rusty-conduit-engine = { git = "https://github.com/RustyConduit/rusty-conduit-engine", tag = "v0.8.2", default-features = false, features = ["cli-support", "import"] }
+rusty-conduit-engine = { git = "https://github.com/RustyConduit/rusty-conduit-engine", tag = "v0.9.0", default-features = false, features = ["cli-support", "import"] }
 
 # Async runtime & utilities
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "io-std"] }

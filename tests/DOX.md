@@ -19,12 +19,12 @@ Owns `tests/`. Behavior under test is owned by `../src/` (and the `rusty-conduit
 - `cargo test --locked` (CI runs it on Linux x86_64, macOS arm64, and Windows x86_64).
 
 ## Feature Map
-- **Routing engine & subcommands** — every condition type, unified/split tables, bypass, composite profiles, failover, global filter, `validate` / `test-route` (including `bypass_mitm` / `--mitm-bypass-host` output). Start: `routing_rules.rs`.
+- **Routing engine & subcommands** — every condition type, unified/split tables, bypass, composite profiles, failover, global filter, `validate` / `test-route` (including `bypass_mitm` / `--mitm-bypass-host` output), and blocklist files end to end over HTTP, `CONNECT`, and SOCKS5. Start: `routing_rules.rs`.
 - **Routed inbound engines** — HTTP forward, HTTPS `CONNECT`, SOCKS4/4a/5 to mock upstreams, failover, filter denial, log route fields. Start: `socks_proxy.rs`.
 - **Upstream dialers** — dialers against mock HTTP / SOCKS proxies, remote DNS. Start: `upstream_proxies.rs`.
 - **Listener layout & multiplexing** — single-port mux, separate listeners, port `0` disabling. Start: `mux_port.rs`.
 - **HTTPS MITM** — MITM over `direct`, SOCKS5, and HTTP `CONNECT` upstreams, access records. Start: `mitm_proxy.rs`.
-- **Hot-reload** — live rule/profile swaps, invalid-config preservation, watcher, `SIGHUP`, tunnel survival. Start: `hot_reload.rs`.
+- **Hot-reload** — live rule/profile swaps, invalid-config preservation, watcher, `SIGHUP`, tunnel survival, blocklist files added or replaced while running. Start: `hot_reload.rs`.
 - **AirSwitch import** — `.bak` fixtures to TOML, round-trip through `validate` / `test-route`, `-o` overwrite protection. Start: `airswitch_import.rs`.
 
 ## Child DOX Index

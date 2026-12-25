@@ -261,6 +261,36 @@ rusty-conduit-switch --config config.toml --block "*.ads.example,10.99.0.0/16"
 rusty-conduit-switch --config config.toml --allow example.com,*.example.org
 ```
 
+> **Warning:** `--allow` on its own is an allowlist. Together with a blocklist file (next
+> section), its rules are only exceptions, and every other destination is allowed.
+
+### Block ads, trackers and malware with blocklists
+
+Download a blocklist, then start the proxy with it:
+
+```sh
+mkdir -p lists && curl -fsSL -o lists/pro.txt https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt
+rusty-conduit-switch --config config.toml --block-list lists/pro.txt
+```
+
+Listed hosts now get `403` (HTTP) or a SOCKS rejection. Plain domain lists, hosts files, and
+AdGuard DNS filter lists work, and you can repeat `--block-list` for up to 32 files. For one or a
+few domains, a `--block` rule is still the simplest way.
+
+- **Exceptions:** if a list blocks a host you need, allow it by name, for example
+  `--allow shop.example.com`; IP and CIDR rules do not work as exceptions to a list.
+- **Updates:** the proxy never downloads lists itself. Download the file again, and the proxy
+  uses the new version within 60 seconds, without a restart.
+
+What blocklists do not cover:
+
+- Clients that do not use the proxy.
+- Clients that resolve names themselves and send an IP address. With SOCKS, use `socks5h://`.
+- Ads served from a site's own domain, because whole hosts are blocked.
+
+The [blocklists guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md)
+has more on choosing lists and updating them on a schedule.
+
 ### Listen on your LAN
 
 ```sh

@@ -1,19 +1,27 @@
 //! Integration tests for the Auto Switch routing engine: every condition type, unified and
 //! split tables, profile-level bypass, composite profiles, failover chain resolution, the
-//! global filter, validation errors, and the `validate` / `test-route` subcommands (both
-//! through the library entry points and the built binary).
+//! global filter, validation errors, the `validate` / `test-route` subcommands (both through
+//! the library entry points and the built binary), and blocklist files end to end.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 use rusty_conduit_switch::config::{CliInput, Config, FileConfig, Inbound, ProfileType};
+use rusty_conduit_switch::logging::{AccessLogConfig, AccessLogger, LogFormat, LogLevel, Logger};
 use rusty_conduit_switch::router::{
     FixedClock, LocalTime, Resolver, RouteDecision, RouteRequest, Router, RouterError,
     SystemResolver, TableKind,
 };
-use rusty_conduit_switch::{cmd_test_route, cmd_validate, EXIT_FATAL};
+use rusty_conduit_switch::server::{EngineHandlers, ListenPlan, RoutingState, Server};
+use rusty_conduit_switch::upstream::DialerOptions;
+use rusty_conduit_switch::{cmd_test_route, cmd_validate, load_block_lists, EXIT_FATAL};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1011,4 +1019,163 @@ fn binary_validate_and_test_route() {
     let (code, _, err) = run(&["validate", "--config", bad.path()]);
     assert_eq!(code, Some(1));
     assert!(err.contains("unknown profile `nowhere`"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// Blocklist files, end to end
+// ---------------------------------------------------------------------------
+
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Read up to the end of an HTTP head.
+async fn read_head(s: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        match tokio::time::timeout(IO_TIMEOUT, s.read_u8()).await.unwrap() {
+            Ok(b) => head.push(b),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8(head).unwrap()
+}
+
+/// An HTTP proxy that answers 200 to everything, and the request lines it got.
+async fn mock_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                let head = read_head(&mut s).await;
+                let line = head.lines().next().unwrap_or_default().to_string();
+                let reply: &[u8] = if line.starts_with("CONNECT ") {
+                    b"HTTP/1.1 200 Connection established\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                record.lock().unwrap().push(line);
+                let _ = s.write_all(reply).await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// The head of the proxy's answer to `request`.
+async fn http_exchange(proxy: SocketAddr, request: String) -> String {
+    let mut s = TcpStream::connect(proxy).await.unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
+    read_head(&mut s).await
+}
+
+/// The HTTP status lines for a plain request and a `CONNECT` to `host`, and the SOCKS5 reply
+/// code for its domain name.
+async fn ask(http: SocketAddr, socks: SocketAddr, host: &str) -> (String, String, u8) {
+    let status = |head: String| head.split(' ').nth(1).unwrap_or_default().to_string();
+    let get = format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let connect = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+    let get = status(http_exchange(http, get).await);
+    let connect = status(http_exchange(http, connect).await);
+
+    let mut s = TcpStream::connect(socks).await.unwrap();
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    s.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut req = vec![5, 1, 0, 3, u8::try_from(host.len()).unwrap()];
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&443u16.to_be_bytes());
+    s.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 2];
+    tokio::time::timeout(IO_TIMEOUT, s.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    (get, connect, reply[1])
+}
+
+#[tokio::test]
+async fn block_list_files_refuse_listed_hosts_before_routing() {
+    let dir = std::env::temp_dir().join(format!("rcs-routing-block-lists-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("ads.txt");
+    std::fs::write(&list, "listed.invalid\n").unwrap();
+
+    // Every name goes to the mock upstream, so an answer 200 proves that it was reached.
+    let (upstream, seen) = mock_upstream().await;
+    let cfg = config(&format!(
+        "allow = [\"ok.listed.invalid\"]\nblock_lists = [{:?}]\n\
+         [profiles.up]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = {}\n\
+         [routing]\ndefault = \"up\"\n\
+         [[routing.rules]]\nname = \"ads-to-up\"\nhost = \"routed.listed.invalid\"\ntarget = \"up\"\n",
+        list.display().to_string(),
+        upstream.port()
+    ));
+    let logger = Logger::with_writer(LogLevel::Quiet, Box::new(std::io::sink()));
+    let files = load_block_lists(&cfg, &logger).unwrap().unwrap();
+    let input = cfg.routing_input_with(Some(&files));
+    let router = cfg.compile_with(&input).unwrap();
+    let routing = RoutingState::from_router(router, &input, DialerOptions::default())
+        .unwrap()
+        .shared();
+    let access = AccessLogger::start(
+        AccessLogConfig::new(LogLevel::Quiet, LogFormat::Text, None, None),
+        logger.clone(),
+    )
+    .await
+    .unwrap();
+    let server = Server::bind(
+        ListenPlan::Separate {
+            http: Some("127.0.0.1:0".parse().unwrap()),
+            socks: Some("127.0.0.1:0".parse().unwrap()),
+        },
+        Arc::new(EngineHandlers::from_routing(
+            routing,
+            access.clone(),
+            logger.clone(),
+        )),
+        logger.clone(),
+    )
+    .await
+    .unwrap();
+    let http = server.local_http_addr().unwrap();
+    let socks = server.local_socks_addr().unwrap();
+    let token = server.shutdown_token();
+    let run = tokio::spawn(server.run());
+
+    // SOCKS5 reply 2: connection not allowed by ruleset.
+    let refused = ("403".to_string(), "403".to_string(), 2);
+    let reached = ("200".to_string(), "200".to_string(), 0);
+
+    // Listed, a subdomain, and a subdomain that a routing rule sends to the upstream.
+    for host in [
+        "listed.invalid",
+        "sub.listed.invalid",
+        "routed.listed.invalid",
+    ] {
+        assert_eq!(ask(http, socks, host).await, refused, "{host}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "{seen:?}");
+
+    // An exception, and a name that is neither listed nor in `allow`: no allowlist.
+    for host in ["ok.listed.invalid", "later.invalid"] {
+        assert_eq!(ask(http, socks, host).await, reached, "{host}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 6, "{seen:?}");
+
+    // A list replaced by a rename applies to the running proxy.
+    let new = dir.join("ads.txt.new");
+    std::fs::write(&new, "listed.invalid\nlater.invalid\n").unwrap();
+    std::fs::rename(&new, &list).unwrap();
+    assert!(files.refresh(&logger));
+    assert_eq!(ask(http, socks, "later.invalid").await, refused);
+    assert_eq!(ask(http, socks, "other.invalid").await, reached);
+
+    token.cancel();
+    assert!(run.await.unwrap().drained);
+    access.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }

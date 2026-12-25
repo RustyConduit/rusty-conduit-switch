@@ -16,6 +16,7 @@
 ## Why rusty-conduit-switch?
 
 - **Auto Switch routing on the server:** Ordered `[[routing.rules]]` send each connection to `direct`, `block`, or a named `http`, `https`, `socks5`, or `socks4a` upstream. Rules match by host, wildcard, regex, IP/CIDR, port, host levels, bypass lists, weekday, time of day, and (for plain HTTP or MITM-decrypted HTTPS) the full URL.
+- **Blocklists:** Refuse ads, trackers, and malware with downloaded lists (`--block-list <PATH>`): plain domain lists, hosts files, or AdGuard DNS filters. Changed files apply within 60 seconds, without a restart. See [Block ads, trackers and malware with blocklists](docs/USER-GUIDE-BASIC.md#block-ads-trackers-and-malware-with-blocklists).
 - **Failover chains:** A target can be an ordered list (`["corp", "backup", "direct"]`). The next profile is tried only when a TCP connect or proxy handshake fails, never after bytes have flowed.
 - **One binary, all inbound protocols:** Plain HTTP forwarding, HTTPS `CONNECT`, SOCKS4, SOCKS4a, and SOCKS5 on separate ports (`3128` / `1080`) or **auto-multiplexed on one port**. Both protocols share one routing table by default, with optional per-protocol overrides.
 - **No local DNS leaks by default:** Hostnames routed to an upstream proxy are sent unresolved (SOCKS5 `ATYP=0x03`, SOCKS4a, or HTTP `CONNECT host:port`). IP/CIDR rules match hostnames through local DNS only if you opt in with `resolve_dns = true`.

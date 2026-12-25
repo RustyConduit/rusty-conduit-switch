@@ -48,6 +48,11 @@ benchmarked directly; validate them under your own traffic profile.
 - Throughput is typically network-bound for opaque tunnels and plain HTTP, and CPU-bound
   (double TLS) in MITM mode.
 
+**Blocklists** (`--block-list`) add little memory, because the server keeps a short hash of each
+name instead of its text. Ten HaGeZi lists plus the Steven Black and AdGuard lists hold 2,055,437
+different names in 24.7 MB, at about 0.1 microseconds per lookup. These figures were measured in
+the engine's benchmark (`examples/blocklist_bench.rs`), not in a running proxy.
+
 ### Memory on many-core Linux (`MALLOC_ARENA_MAX`)
 
 On Linux, the prebuilt binaries and the container image use glibc's `malloc`, which gives each

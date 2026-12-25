@@ -3,8 +3,9 @@
 //!
 //! Covered: live routing-rule swap, live upstream-profile swap, invalid TOML (and invalid
 //! config) preserving the previous working snapshot, atomic rename-over-file saves seen by
-//! `--watch-config`, Unix `SIGHUP` reload, the non-reloadable-field `INFO` notice, and an
-//! established tunnel (HTTP `CONNECT` and SOCKS5) surviving a reload that would now block it.
+//! `--watch-config`, Unix `SIGHUP` reload, the non-reloadable-field `INFO` notice, an
+//! established tunnel (HTTP `CONNECT` and SOCKS5) surviving a reload that would now block it,
+//! and blocklist files that are added or replaced while the proxy runs.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use rusty_conduit_switch::config::{CliInput, Config, Inbound};
+use rusty_conduit_switch::load_block_lists;
 use rusty_conduit_switch::logging::{AccessLogConfig, AccessLogger, LogFormat, LogLevel, Logger};
 use rusty_conduit_switch::reload::{ReloadTrigger, Reloader, RuntimeConfig, SharedRuntime};
 use rusty_conduit_switch::router::RouteRequest;
@@ -164,7 +166,9 @@ impl Proxy {
         )
         .await
         .unwrap();
-        let runtime = RuntimeConfig::from_input(&cfg.routing_input(), DialerOptions::default())
+        let block_lists = load_block_lists(&cfg, &logger).unwrap();
+        let input = cfg.routing_input_with(block_lists.as_deref());
+        let runtime = RuntimeConfig::from_input(&input, DialerOptions::default())
             .unwrap()
             .shared();
         let handlers =
@@ -181,6 +185,7 @@ impl Proxy {
             Arc::clone(&runtime),
             cli,
             cfg.clone(),
+            block_lists,
             DialerOptions::default(),
             logger,
         ));
@@ -253,6 +258,23 @@ impl Proxy {
         }
         panic!(
             "{target} never routed to {profile} (generation {}); log:\n{}",
+            self.generation(),
+            self.logs.text()
+        );
+    }
+
+    /// Wait (bounded) until the active snapshot refuses `host`.
+    async fn wait_denied(&self, host: &str) {
+        for _ in 0..1000 {
+            let state = self.runtime.load_full();
+            let req = RouteRequest::new(Inbound::Http, host, 443);
+            if state.router.route(&req).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "{host} never refused (generation {}); log:\n{}",
             self.generation(),
             self.logs.text()
         );
@@ -477,9 +499,23 @@ async fn watch_config_sees_atomic_rename_over_save() {
     }
 }
 
+/// `SIGHUP` reaches every handler in the process, so only one test may use it at a time.
+#[cfg(unix)]
+static SIGHUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(unix)]
+fn send_sighup() {
+    let status = std::process::Command::new("kill")
+        .args(["-HUP", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sighup_triggers_reload() {
+    let _lock = SIGHUP_LOCK.lock().await;
     let echo = echo_server().await;
     let proxy = Proxy::start("sighup", &port_rule(echo, "block")).await;
     let task = proxy
@@ -488,11 +524,7 @@ async fn sighup_triggers_reload() {
         .expect("SIGHUP handler");
 
     proxy.write(&port_rule(echo, "direct"));
-    let status = std::process::Command::new("kill")
-        .args(["-HUP", &std::process::id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    send_sighup();
     proxy.wait_generation(1).await;
     assert!(proxy.logs.text().contains("received SIGHUP"));
     let (mut s, status) = http_connect(proxy.addr, &echo.to_string()).await;
@@ -590,4 +622,87 @@ async fn reloader_reads_the_configured_path() {
     let proxy = Proxy::start("path", "").await;
     assert_eq!(proxy.reloader.path(), Some(Path::new(&proxy.path)));
     proxy.stop().await;
+}
+
+/// Sends every host to `up`, a mock proxy; names under `.invalid` need no DNS this way.
+fn all_to_upstream(up: SocketAddr) -> String {
+    format!(
+        "{}[routing]\ndefault = \"up\"\n",
+        upstream_profile("up", up)
+    )
+}
+
+#[tokio::test]
+async fn watch_config_applies_added_block_lists_and_keeps_open_tunnels() {
+    let (up, _seen) = connect_proxy(echo_server().await).await;
+    let header = "watch_config = true\nwatch_debounce = \"100ms\"\n";
+    let rest = all_to_upstream(up);
+    let proxy = Proxy::start("watch-lists", &format!("{header}{rest}")).await;
+    let list = proxy.dir.join("ads.txt");
+    std::fs::write(&list, "listed.invalid\n").unwrap();
+    let tasks = rusty_conduit_switch::start_reload_triggers(
+        Arc::clone(&proxy.reloader),
+        &proxy.cfg,
+        proxy.token.clone(),
+        &Logger::with_writer(LogLevel::Quiet, Box::new(std::io::sink())),
+    );
+    assert!(!tasks.is_empty());
+    // Give the platform watcher a moment to arm.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (mut tunnel, status) = http_connect(proxy.addr, "sub.listed.invalid:443").await;
+    assert_eq!(status, 200);
+    assert_echo(&mut tunnel, b"before").await;
+
+    proxy.save_atomically(&format!("{header}block_lists = [{list:?}]\n{rest}"));
+    proxy.wait_denied("sub.listed.invalid").await;
+    let (_s, status) = http_connect(proxy.addr, "sub.listed.invalid:443").await;
+    assert_eq!(status, 403);
+    let (_s, status) = http_connect(proxy.addr, "other.invalid:443").await;
+    assert_eq!(status, 200);
+    assert_echo(&mut tunnel, b"after reload").await;
+
+    drop(tunnel);
+    proxy.stop().await;
+    for t in tasks {
+        tokio::time::timeout(IO_TIMEOUT, t).await.unwrap().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_rereads_a_replaced_block_list_file() {
+    let _lock = SIGHUP_LOCK.lock().await;
+    let (up, _seen) = connect_proxy(echo_server().await).await;
+    let lists = temp_dir("sighup-lists-files");
+    let list = lists.join("ads.txt");
+    std::fs::write(&list, "listed.invalid\n").unwrap();
+    let toml = format!("block_lists = [{list:?}]\n{}", all_to_upstream(up));
+    let proxy = Proxy::start("sighup-lists", &toml).await;
+    let task = proxy
+        .reloader
+        .spawn_sighup(proxy.token.clone())
+        .expect("SIGHUP handler");
+    let (_s, status) = http_connect(proxy.addr, "listed.invalid:443").await;
+    assert_eq!(status, 403);
+    let (s, status) = http_connect(proxy.addr, "new.invalid:443").await;
+    assert_eq!(status, 200);
+    drop(s);
+
+    let new = lists.join("ads.txt.new");
+    std::fs::write(&new, "listed.invalid\nnew.invalid\n").unwrap();
+    std::fs::rename(&new, &list).unwrap();
+    send_sighup();
+    proxy.wait_denied("new.invalid").await;
+    for host in ["listed.invalid:443", "new.invalid:443"] {
+        let (_s, status) = http_connect(proxy.addr, host).await;
+        assert_eq!(status, 403, "{host}");
+    }
+
+    proxy.stop().await;
+    tokio::time::timeout(IO_TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&lists);
 }

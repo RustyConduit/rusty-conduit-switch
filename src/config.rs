@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -32,6 +33,8 @@ use crate::http::ErrorPageTemplate;
 use crate::logging::{LogFormat, LogLevel};
 use crate::net::KeepaliveSettings;
 use crate::router::Router;
+use rusty_conduit_engine::blocklist::{BlocklistError, BlocklistPolicy, MAX_LISTS};
+use rusty_conduit_engine::cli_support::blocklists::BlocklistFiles;
 use rusty_conduit_engine::cli_support::file::{
     merge_logging, merge_mitm, FileValueError, LoggingCliValues, MitmCliValues,
 };
@@ -106,6 +109,8 @@ pub enum ConfigError {
     InvalidMitmInsecureHost { rule: String, message: String },
     #[error("invalid --mitm-bypass-host rule {rule:?}: {message}")]
     InvalidMitmBypassHost { rule: String, message: String },
+    #[error("--block-list: {0}")]
+    BlockLists(BlocklistError),
     #[error("--connect-timeout must be greater than 0")]
     ZeroConnectTimeout,
     #[error("invalid profile `{profile}`: {message}")]
@@ -452,6 +457,8 @@ pub struct FileConfig {
     pub tcp_keepalive_retries: Option<u32>,
     pub allow: Option<Vec<String>>,
     pub block: Option<Vec<String>>,
+    /// Blocklist files, used exactly as written.
+    pub block_lists: Option<Vec<PathBuf>>,
     #[serde(default)]
     pub filter: FileFilterConfig,
     #[serde(default)]
@@ -503,10 +510,12 @@ pub struct Config {
     pub tcp_keepalive_idle: Duration,
     pub tcp_keepalive_interval: Duration,
     pub tcp_keepalive_retries: u32,
-    /// Destination allowlist rules (exceptions to `block` when both are set).
+    /// Destination allowlist rules (exceptions when `block` or `block_lists` is set).
     pub allow: Vec<FilterRule>,
     /// Destination blocklist rules (combine with `allow` to carve out exceptions).
     pub block: Vec<FilterRule>,
+    /// Blocklist files (`allow` rules are exceptions to them, never an allowlist).
+    pub block_lists: Vec<PathBuf>,
     pub mitm_ca_cert: Option<PathBuf>,
     pub mitm_ca_key: Option<PathBuf>,
     pub mitm_ca_p12: Option<PathBuf>,
@@ -556,6 +565,7 @@ impl fmt::Debug for Config {
             .field("tcp_keepalive_retries", &self.tcp_keepalive_retries)
             .field("allow", &self.allow)
             .field("block", &self.block)
+            .field("block_lists", &self.block_lists)
             .field("mitm_ca_cert", &self.mitm_ca_cert)
             .field("mitm_ca_key", &self.mitm_ca_key)
             .field("mitm_ca_p12", &self.mitm_ca_p12)
@@ -599,6 +609,7 @@ impl Default for Config {
             tcp_keepalive_retries: KeepaliveSettings::DEFAULT.retries,
             allow: Vec::new(),
             block: Vec::new(),
+            block_lists: Vec::new(),
             mitm_ca_cert: None,
             mitm_ca_key: None,
             mitm_ca_p12: None,
@@ -726,6 +737,11 @@ impl Config {
         } else {
             a.connection.block
         };
+        let block_lists = if a.connection.block_list.is_empty() {
+            file.block_lists.unwrap_or_default()
+        } else {
+            a.connection.block_list
+        };
         let mut deprecations = cli.deprecated;
         if used_keepalive_table {
             deprecations.push(
@@ -781,6 +797,7 @@ impl Config {
                 .unwrap_or(d.tcp_keepalive_retries),
             allow,
             block,
+            block_lists,
             mitm_ca_cert: mitm.ca_cert,
             mitm_ca_key: mitm.ca_key,
             mitm_ca_p12: mitm.ca_p12,
@@ -836,6 +853,11 @@ impl Config {
         }
         self.mitm_insecure_rules()?;
         self.mitm_bypass_rules()?;
+        if self.block_lists.len() > MAX_LISTS {
+            return Err(ConfigError::BlockLists(BlocklistError::TooMany(
+                self.block_lists.len(),
+            )));
+        }
         if self.connect_timeout.is_zero() {
             return Err(ConfigError::ZeroConnectTimeout);
         }
@@ -866,6 +888,15 @@ impl Config {
             routing_input.connect_timeout = self.connect_timeout;
             routing_input
         }
+    }
+
+    /// [`Self::routing_input`] plus the loaded blocklists, with the `allow` rules as exceptions.
+    pub fn routing_input_with(&self, block_lists: Option<&BlocklistFiles>) -> RoutingInput {
+        let mut routing_input = self.routing_input();
+        routing_input.blocklists = block_lists.map(|files| {
+            BlocklistPolicy::all(Arc::clone(files.lists())).with_exceptions(self.allow.clone())
+        });
+        routing_input
     }
 
     /// Parse `mitm_insecure_hosts` into filter rules; the first invalid rule is an error.
@@ -1068,9 +1099,15 @@ impl Config {
         })
     }
 
-    /// The configured global destination filter, or `None` when unfiltered.
+    /// The configured global destination filter, or `None` when unfiltered. With blocklist
+    /// files, `allow` rules only hold exceptions and never form an allowlist.
     pub fn host_filter(&self) -> Option<HostFilter> {
-        HostFilter::from_lists(self.allow.clone(), self.block.clone())
+        let (allow, block) = (self.allow.clone(), self.block.clone());
+        if self.block_lists.is_empty() {
+            HostFilter::from_lists(allow, block)
+        } else {
+            HostFilter::from_lists_with_blocklists(allow, block)
+        }
     }
 
     /// The configured MITM CA source, or `None` when MITM mode is OFF.
@@ -1124,6 +1161,13 @@ impl Config {
                     .to_string(),
             );
         }
+        if !self.block_lists.is_empty() && !self.allow.is_empty() && self.block.is_empty() {
+            out.push(
+                "NOTICE: with --block-list, --allow rules are exceptions to the blocklists, not \
+                 an allowlist: every other destination is allowed"
+                    .to_string(),
+            );
+        }
         out.extend(self.deprecations.iter().cloned());
         out
     }
@@ -1174,12 +1218,16 @@ impl Config {
             .host_filter()
             .map(|f| format!(" filter={}({})", f.mode_str(), f.len()))
             .unwrap_or_default();
+        let blocklists = match self.block_lists.len() {
+            0 => String::new(),
+            n => format!(" blocklists={n}"),
+        };
         format!(
             "bind={} http_port={} socks_port={} multiplexed={} max_connections={} \
              connect_timeout={} tcp_keepalive={keepalive} mitm={mitm} mitm_cert_ttl={} \
              mitm_cert_cache_max_entries={} mitm_upstream_tls={upstream_tls} mitm_bypass_hosts={} socks_block_web={} error_page={} log_level={} \
              log_format={} \
-             http_access_log={} socks_log={} profiles={} rules={} watch_config={} config={}{filter}",
+             http_access_log={} socks_log={} profiles={} rules={} watch_config={} config={}{filter}{blocklists}",
             self.bind,
             port(self.http_port),
             port(self.socks_port),
@@ -2164,6 +2212,107 @@ target = "direct"
         assert!(err.contains("socks_block_web"), "{err}");
         let cfg = load(&["--watch-config"]).unwrap();
         assert!(cfg.notices().iter().any(|n| n.contains("--watch-config")));
+    }
+
+    // ---- Blocklist files ----
+
+    const ALLOW_NOTICE: &str = "NOTICE: with --block-list, --allow rules are exceptions to the \
+                                blocklists, not an allowlist: every other destination is allowed";
+
+    fn paths(raw: &[&str]) -> Vec<PathBuf> {
+        raw.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn block_lists_toml_cli_and_env() {
+        let env = EnvGuard::new(&[]);
+        assert!(load(&[]).unwrap().block_lists.is_empty());
+        let toml = "block_lists = [\"lists/multi.txt\", \"/srv/hosts\"]\n";
+        let cfg = from_toml(toml).unwrap();
+        assert_eq!(cfg.block_lists, paths(&["lists/multi.txt", "/srv/hosts"]));
+        assert!(format!("{cfg:?}").contains("lists/multi.txt"));
+        // The deprecated [filter] table does not have the key.
+        assert!(matches!(
+            from_toml("[filter]\nblock_lists = [\"a.txt\"]\n"),
+            Err(ConfigError::ParseFile { .. })
+        ));
+
+        // CLI files replace the file's list, as --allow / --block do.
+        let file = temp_file(toml);
+        let f = file.to_str().unwrap();
+        let cfg = load(&[
+            "--config",
+            f,
+            "--block-list",
+            "a.txt",
+            "--block-list",
+            "b.txt",
+        ])
+        .unwrap();
+        assert_eq!(cfg.block_lists, paths(&["a.txt", "b.txt"]));
+        drop(env);
+
+        let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SWITCH_BLOCK_LIST", "c.txt,/d/e.txt")]);
+        let cfg = load(&["--config", f]).unwrap();
+        assert_eq!(cfg.block_lists, paths(&["c.txt", "/d/e.txt"]));
+        fs::remove_file(file).ok();
+    }
+
+    #[test]
+    fn at_most_32_block_lists() {
+        let _env = EnvGuard::new(&[]);
+        let with = |n: usize| Config {
+            block_lists: (0..n).map(|i| format!("{i}.txt").into()).collect(),
+            ..Config::default()
+        };
+        with(32).validate().unwrap();
+        let err = with(33).validate().unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::BlockLists(BlocklistError::TooMany(33))
+        ));
+        let err = err.to_string();
+        assert!(
+            err.starts_with("--block-list: ") && err.contains("33") && err.contains("32"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn allow_rules_are_exceptions_with_block_lists() {
+        let _env = EnvGuard::new(&[]);
+        let filter = |args: &[&str]| load(args).unwrap().host_filter();
+        let allow = ["--allow", "ok.example"];
+        let list = ["--block-list", "a.txt"];
+        let block = ["--block", "bad.example"];
+        assert!(matches!(filter(&allow), Some(HostFilter::Allow(_))));
+        assert_eq!(filter(&[allow, list].concat()), None);
+        assert!(matches!(
+            filter(&[allow, list, block].concat()),
+            Some(HostFilter::BlockExcept { .. })
+        ));
+
+        let noticed = |args: &[&str]| {
+            let notices = load(args).unwrap().notices();
+            notices.iter().any(|n| n == ALLOW_NOTICE)
+        };
+        assert!(noticed(&[allow, list].concat()));
+        assert!(!noticed(&allow));
+        assert!(!noticed(&list));
+        assert!(!noticed(&[allow, block].concat()));
+        assert!(!noticed(&[list, block].concat()));
+        assert!(!noticed(&[allow, list, block].concat()));
+    }
+
+    #[test]
+    fn summary_counts_block_lists() {
+        let _env = EnvGuard::new(&[]);
+        let summary = |args: &[&str]| load(args).unwrap().summary();
+        assert!(!summary(&["--block", "bad.example"]).contains("blocklists="));
+        let s = summary(&["--block-list", "a.txt,b.txt"]);
+        assert!(s.ends_with("config=none blocklists=2"), "{s}");
+        let s = summary(&["--block-list", "a.txt", "--block", "bad.example"]);
+        assert!(s.ends_with(" filter=block(1) blocklists=1"), "{s}");
     }
 
     fn rules(raw: &[&str]) -> Vec<FilterRule> {

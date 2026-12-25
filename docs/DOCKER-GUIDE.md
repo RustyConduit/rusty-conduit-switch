@@ -123,6 +123,34 @@ With a single-file mount (`-v "$PWD/config.toml:/etc/rusty-conduit-switch/config
 rename-on-save leaves the container pointing at a file that no longer exists: the edit is never
 seen, and the path inside the container disappears.
 
+### Blocklists
+
+Keep downloaded [blocklists](USER-GUIDE-BASIC.md#block-ads-trackers-and-malware-with-blocklists) in
+their own directory and mount that **directory** read-only:
+
+```sh
+mkdir -p conf/lists lists   # conf/lists is the mount point inside the read-only config mount
+docker run -d --name rusty-conduit-switch --restart unless-stopped \
+  -p 127.0.0.1:3128:3128 \
+  -p 127.0.0.1:1080:1080 \
+  -v "$PWD/conf:/etc/rusty-conduit-switch:ro" \
+  -v "$PWD/lists:/etc/rusty-conduit-switch/lists:ro" \
+  ghcr.io/rustyconduit/rusty-conduit-switch:2 \
+  --config /etc/rusty-conduit-switch/config.toml --watch-config
+```
+
+Name the files in `config.toml`, with their paths inside the container:
+
+```toml
+block_lists = ["/etc/rusty-conduit-switch/lists/pro.txt"]
+```
+
+Do not mount a single list file. An update replaces the file by a rename, and a single-file mount
+keeps showing the old one. With the directory mounted, the proxy uses the new file within 60
+seconds, or at once on `SIGHUP`. It never downloads lists itself; the [blocklists
+guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md)
+shows how to schedule the update.
+
 ---
 
 ## 5. Reaching upstream proxies from a container
