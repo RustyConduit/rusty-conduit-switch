@@ -193,6 +193,7 @@ pub enum Command {
         )]
         inbound: Inbound,
         /// Target as HOST[:PORT] or a full URL
+        #[allow(rustdoc::broken_intra_doc_links)] // --help text: the brackets are not a link
         #[arg(value_name = "HOST[:PORT] | URL")]
         target: String,
     },
@@ -205,6 +206,7 @@ pub enum Command {
         #[arg(short = 'o', long = "output", value_name = "OUT.toml")]
         output: Option<PathBuf>,
         /// SwitchProfile to import as [routing]
+        #[allow(rustdoc::broken_intra_doc_links)] // --help text: the brackets are not a link
         #[arg(long, value_name = "SWITCH_PROFILE_NAME")]
         profile: Option<String>,
         /// Overwrite the output file if it already exists
