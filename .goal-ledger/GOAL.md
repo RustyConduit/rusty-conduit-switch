@@ -6,7 +6,7 @@
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: none
+- Last completed phase: phase-0001
 
 ## Execution
 - Execution mode: delegated
@@ -24,16 +24,16 @@
 - Work upstream at start: none
 
 ## Phases
-- [ongoing] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
+- [done] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
 - [todo] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
 - [todo] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0001 executing
-- Next role: executor
-- Next action: finish phase-0001
-- Last verified evidence: goal-ledger(approve) committed on goal/20270101-switch-zero-ux-security
+- Current position: phase-0001 done
+- Next role: planner
+- Next action: review phase-0001 and continue
+- Last verified evidence: phase-0001 `## Verify` all exit 0 (fmt, clippy, 8 import:: unit tests, 15 airswitch_import tests)
 - Blockers: none
 
 ## Review
@@ -46,3 +46,4 @@
 - created ledger with 4 phases
 - user approved Gates A-C; created isolated branch goal/20270101-switch-zero-ux-security from main@94814ee1585f5bacda780bc2edf96a0f39e38e21
 - began execution; delegated phase-0001 to herdr-subagent claude (opus, effort=high)
+- phase-0001 done: bounded .bak reads, 0o600 output, atomic --force replace
