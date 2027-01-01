@@ -12,11 +12,11 @@
 - Do NOT modify `.rs` files, `Cargo.toml`, or `.github/` here; do NOT bump versions or tag a release.
 
 ## Scope
-- In: `DOX.md`
+- In: `DOX.md`, `tests/DOX.md`
 - Out: `src/`, `tests/`, `Cargo.toml`, `Cargo.lock`, `.github/`
 
 ## Sub-tasks
-1. [todo] Review `git diff` from phases 1–3 against `DOX.md` and update affected Project Rules / Feature Map bullets so no doc contradicts the hardened behavior — done when: every changed behavior from phases 1–3 is accurately reflected in `DOX.md`.
+1. [todo] Review `git diff` from phases 1–3 against `DOX.md` and `tests/DOX.md`, and update affected Project Rules / Feature Map bullets (including bounded config/secret/`.bak` reads, `0o600` atomic import output, fail-closed blocklist hot-reload, bounded watcher/debounce, and `upstream_tls_warnings`) so no doc contradicts the hardened behavior — done when: every changed behavior from phases 1–3 is accurately reflected in `DOX.md` and `tests/DOX.md`.
 2. [todo] Run the full `DOX.md` verification suite from the project root and record exact results in `## Evidence` — done when: every command in `## Verify` exits 0.
 
 ## Verify

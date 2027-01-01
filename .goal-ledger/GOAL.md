@@ -30,10 +30,10 @@
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0002 done
-- Next role: planner
-- Next action: review phase-0002 and continue
-- Last verified evidence: phase-0002 Verify block exits 0 (70 reload::/config:: unit tests, 11 hot_reload tests, fmt, clippy)
+- Current position: phase-0003 delegated
+- Next role: executor
+- Next action: execute phase-0003
+- Last verified evidence: planner verified phase-0002 diff (48584d5) and re-ran verify suite (70 unit + 11 hot_reload integration tests passed)
 - Blockers: none
 
 ## Review
@@ -49,3 +49,4 @@
 - phase-0001 done: bounded .bak reads, 0o600 output, atomic --force replace
 - planner accepted phase-0001 and delegated phase-0002 to herdr-subagent claude (opus, effort=high)
 - phase-0002 done: hot-reload rejects unusable blocklist files, watcher channel and debounce bounded, `tls_insecure_skip_verify` warnings
+- planner accepted phase-0002 and delegated phase-0003 to herdr-subagent claude (opus, effort=high)
