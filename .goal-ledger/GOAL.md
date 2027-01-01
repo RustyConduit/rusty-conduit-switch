@@ -30,10 +30,10 @@
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0003 done
-- Next role: planner
-- Next action: review phase-0003 and continue
-- Last verified evidence: phase-0003 `## Verify` block exits 0 (77 config/reload unit + 11 hot_reload tests, `PURE_RUST_CRYPTO_OK`); full `cargo test --locked` also passes
+- Current position: phase-0004 delegated
+- Next role: executor
+- Next action: execute phase-0004
+- Last verified evidence: planner verified phase-0003 diff (91b2c03, +1 line Cargo.lock) and re-ran verify suite (77 unit + 11 hot_reload tests, PURE_RUST_CRYPTO_OK)
 - Blockers: none
 
 ## Review
@@ -51,3 +51,4 @@
 - phase-0002 done: hot-reload rejects unusable blocklist files, watcher channel and debounce bounded, `tls_insecure_skip_verify` warnings
 - planner accepted phase-0002 and delegated phase-0003 to herdr-subagent claude (opus, effort=high)
 - phase-0003 done: config file (4 MiB), MITM passphrase file and profile password files (64 KiB) must be bounded regular files, read into wiped buffers
+- planner accepted phase-0003 and delegated phase-0004 to herdr-subagent claude (opus, effort=high)
