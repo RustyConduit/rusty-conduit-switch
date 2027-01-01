@@ -1,6 +1,6 @@
 # phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: none
 - Goal: Create `import-airswitch -o` output files with Unix `0o600` permissions, make `--force` write via an atomic `0o600` same-directory temp file + rename (never following symlinks), and bound `.bak` input reads to regular files ≤16 MiB.

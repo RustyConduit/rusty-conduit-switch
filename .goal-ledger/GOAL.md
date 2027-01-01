@@ -24,15 +24,15 @@
 - Work upstream at start: none
 
 ## Phases
-- [todo] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
+- [ongoing] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
 - [todo] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
 - [todo] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0001 delegated
+- Current position: phase-0001 executing
 - Next role: executor
-- Next action: execute phase-0001
+- Next action: finish phase-0001
 - Last verified evidence: goal-ledger(approve) committed on goal/20270101-switch-zero-ux-security
 - Blockers: none
 
