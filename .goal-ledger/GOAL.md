@@ -6,7 +6,7 @@
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: phase-0002
+- Last completed phase: phase-0003
 
 ## Execution
 - Execution mode: delegated
@@ -26,14 +26,14 @@
 ## Phases
 - [done] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
 - [done] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
-- [ongoing] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
+- [done] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0003 executing
-- Next role: executor
-- Next action: finish phase-0003
-- Last verified evidence: planner verified phase-0002 diff (48584d5) and re-ran verify suite (70 unit + 11 hot_reload integration tests passed)
+- Current position: phase-0003 done
+- Next role: planner
+- Next action: review phase-0003 and continue
+- Last verified evidence: phase-0003 `## Verify` block exits 0 (77 config/reload unit + 11 hot_reload tests, `PURE_RUST_CRYPTO_OK`); full `cargo test --locked` also passes
 - Blockers: none
 
 ## Review
@@ -50,3 +50,4 @@
 - planner accepted phase-0001 and delegated phase-0002 to herdr-subagent claude (opus, effort=high)
 - phase-0002 done: hot-reload rejects unusable blocklist files, watcher channel and debounce bounded, `tls_insecure_skip_verify` warnings
 - planner accepted phase-0002 and delegated phase-0003 to herdr-subagent claude (opus, effort=high)
+- phase-0003 done: config file (4 MiB), MITM passphrase file and profile password files (64 KiB) must be bounded regular files, read into wiped buffers

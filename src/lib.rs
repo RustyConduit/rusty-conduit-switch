@@ -34,7 +34,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use config::{CliInput, Command, Config, ConfigError, Inbound};
+use config::{resolve_password_files, CliInput, Command, Config, ConfigError, Inbound};
 use http::ErrorPageTemplate;
 use logging::{AccessLogConfig, AccessLogger, LogLevel, Logger};
 use router::{ParsedTarget, RouteRequest, Router};
@@ -141,13 +141,14 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
             return ExitCode::from(EXIT_FATAL);
         }
     };
-    let input = cfg.routing_input_with(block_lists.as_deref());
+    let mut input = cfg.routing_input_with(block_lists.as_deref());
     // `load_config` compiled the router without the lists.
     let router = match &block_lists {
         Some(_) => cfg.compile_with(&input).map_err(|e| e.to_string()),
         None => Ok(router),
     };
     let routing = match router.and_then(|router| {
+        resolve_password_files(&mut input).map_err(|e| e.to_string())?;
         RoutingState::from_router(router, &input, dialer_opts.clone()).map_err(|e| e.to_string())
     }) {
         Ok(r) => r.shared(),
@@ -163,7 +164,11 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
     if let Some(files) = &block_lists {
         files.spawn_refresh(REFRESH_INTERVAL, logger.clone());
     }
-    let mitm_state = match mitm::MitmState::from_options(&cfg.mitm_options()) {
+    let mitm_state = match cfg
+        .resolved_mitm_options()
+        .map_err(mitm::MitmError::from)
+        .and_then(|options| mitm::MitmState::from_options(&options))
+    {
         Ok(m) => m,
         Err(e) => {
             logger.fatal(format!("MITM setup failed: {e}"));
@@ -348,13 +353,14 @@ pub fn preflight_checks(cfg: &Config, router: Router) -> Result<(), String> {
     if !bad_lists.is_empty() {
         return Err(bad_lists.join("; "));
     }
-    RoutingState::from_router(
-        router,
-        &cfg.routing_input(),
-        upstream::DialerOptions::default(),
-    )
-    .map_err(|e| e.to_string())?;
-    preflight::check_mitm(&cfg.mitm_options())?;
+    let mut input = cfg.routing_input();
+    resolve_password_files(&mut input).map_err(|e| e.to_string())?;
+    RoutingState::from_router(router, &input, upstream::DialerOptions::default())
+        .map_err(|e| e.to_string())?;
+    let mitm_options = cfg
+        .resolved_mitm_options()
+        .map_err(|e| format!("MITM setup failed: {e}"))?;
+    preflight::check_mitm(&mitm_options)?;
     cfg.error_page_template().map(|_| ())
 }
 
@@ -954,5 +960,72 @@ mod tests {
         assert!(engines.http_engine().error_page().is_builtin());
         let _ = access.shutdown().await;
         let _ = std::fs::remove_file(&page);
+    }
+
+    /// Bad secret files, each with its error: an oversized file, a folder, and (on Unix)
+    /// `/dev/zero`, which never ends. The first one is a temporary file.
+    fn bad_secret_files(name: &str) -> Vec<(std::path::PathBuf, &'static str)> {
+        let huge =
+            std::env::temp_dir().join(format!("rcs-lib-{name}-{}.secret", std::process::id()));
+        std::fs::write(&huge, "canary-secret".repeat(64 * 1024)).unwrap();
+        let mut out = vec![
+            (huge, "file is larger than 64 KiB"),
+            (std::env::temp_dir(), "not a regular file"),
+        ];
+        if cfg!(unix) {
+            out.push(("/dev/zero".into(), "not a regular file"));
+        }
+        out
+    }
+
+    /// `cfg` must fail both `validate`'s pre-flight checks and startup with `expected`.
+    async fn rejected_everywhere(cfg: Config, expected: &str) {
+        let router = cfg.compile().unwrap();
+        let err = preflight_checks(&cfg, router.clone()).unwrap_err();
+        assert!(err.contains(expected), "{err}");
+        assert!(!err.contains("canary-secret"), "{err}");
+
+        let log = std::env::temp_dir().join(format!("rcs-lib-fatal-{}.log", std::process::id()));
+        let file = std::fs::File::create(&log).unwrap();
+        let logger = Logger::with_writer(LogLevel::Info, Box::new(file));
+        let code = run(cfg, router, CliInput::default(), logger).await;
+        assert_eq!(code, ExitCode::from(EXIT_FATAL));
+        let text = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).ok();
+        assert!(text.contains("FATAL") && text.contains(expected), "{text}");
+        assert!(!text.contains("canary-secret"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn bad_secret_files_fail_validate_and_startup() {
+        let files = bad_secret_files("secrets");
+        for (path, problem) in &files {
+            let mut profile = config::ProfileConfig::of_kind(config::ProfileType::Socks5);
+            profile.host = Some("10.0.0.2".into());
+            profile.port = Some(1080);
+            profile.password_file = Some(path.clone());
+            let cfg = Config {
+                profiles: [("corp".to_string(), profile)].into(),
+                ..Config::default()
+            };
+            let expected = format!(
+                "profile `corp`: failed to resolve password: password file {}: {problem}",
+                path.display()
+            );
+            rejected_everywhere(cfg, &expected).await;
+
+            // The passphrase file is read before the CA, which does not exist here.
+            let cfg = Config {
+                mitm_ca_p12: Some("/definitely/not/here.p12".into()),
+                mitm_ca_passphrase_file: Some(path.clone()),
+                ..Config::default()
+            };
+            let expected = format!(
+                "MITM setup failed: failed to read passphrase file {}: {problem}",
+                path.display()
+            );
+            rejected_everywhere(cfg, &expected).await;
+        }
+        std::fs::remove_file(&files[0].0).ok();
     }
 }

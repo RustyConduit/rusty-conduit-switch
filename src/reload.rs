@@ -40,7 +40,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{CliInput, Config, ConfigError, FileConfig};
+use crate::config::{resolve_password_files, CliInput, Config, ConfigError, FileConfig};
 use crate::logging::Logger;
 use crate::upstream::DialerOptions;
 use rusty_conduit_engine::cli_support::blocklists::{
@@ -360,8 +360,9 @@ impl Reloader {
             }
             crate::load_block_lists(&cfg, &self.logger).map_err(ConfigError::BlockLists)?
         };
-        let input = cfg.routing_input_with(block_lists.as_deref());
+        let mut input = cfg.routing_input_with(block_lists.as_deref());
         let router = cfg.compile_with(&input)?;
+        resolve_password_files(&mut input)?;
         let runtime = RoutingState::from_router(router, &input, self.opts.clone())?;
         Ok((Active { cfg, block_lists }, runtime, ignored))
     }
@@ -666,6 +667,98 @@ mod tests {
         // A later valid file still reloads.
         std::fs::write(&path, BASE).unwrap();
         assert_eq!(r.reload_once(ReloadTrigger::Manual).unwrap().generation, 1);
+    }
+
+    #[test]
+    fn unreadable_config_file_keeps_previous_snapshot() {
+        let (r, path, cap) = reloader("bad-file", BASE, &[]);
+        let before = r.shared().load_full();
+        let rejected = |problem: &str| {
+            let err = r.reload_once(ReloadTrigger::Manual).unwrap_err();
+            assert!(
+                matches!(err, ReloadError::Config(ConfigError::ReadFile { .. })),
+                "{err:?}"
+            );
+            assert!(err.to_string().ends_with(problem), "{err}");
+            assert!(Arc::ptr_eq(&before, &r.shared().load_full()));
+            assert!(
+                cap.text()
+                    .lines()
+                    .last()
+                    .is_some_and(|l| l.contains("keeping generation=0") && l.contains(problem)),
+                "{}",
+                cap.text()
+            );
+        };
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(4 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        rejected("file is larger than 4096 KiB");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        rejected("not a regular file");
+        std::fs::remove_dir(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+            rejected("not a regular file");
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        // A good file reloads again.
+        std::fs::write(&path, BASE).unwrap();
+        assert_eq!(r.reload_once(ReloadTrigger::Manual).unwrap().generation, 1);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn bad_password_file_keeps_previous_snapshot() {
+        let (r, path, cap) = reloader("bad-password-file", BASE, &[]);
+        let before = r.shared().load_full();
+        let secret = path.with_file_name("corp_pass");
+        let text = BASE.replace(
+            "port = 3128\n",
+            &format!("port = 3128\npassword_file = {secret:?}\n"),
+        );
+        std::fs::write(&path, text).unwrap();
+        let rejected = |problem: &str| {
+            let err = r.reload_once(ReloadTrigger::Manual).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ReloadError::Config(ConfigError::ResolvePassword { .. })
+                ),
+                "{err:?}"
+            );
+            assert!(err.to_string().ends_with(problem), "{err}");
+            assert!(Arc::ptr_eq(&before, &r.shared().load_full()));
+            assert!(!cap.text().contains("canary-secret"), "{}", cap.text());
+        };
+
+        std::fs::write(&secret, "canary-secret".repeat(64 * 1024)).unwrap();
+        rejected("file is larger than 64 KiB");
+        std::fs::remove_file(&secret).unwrap();
+
+        std::fs::create_dir(&secret).unwrap();
+        rejected("not a regular file");
+        std::fs::remove_dir(&secret).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", &secret).unwrap();
+            rejected("not a regular file");
+            std::fs::remove_file(&secret).unwrap();
+        }
+
+        // A good file reloads, and the running config keeps the path, not the password.
+        std::fs::write(&secret, "canary-secret\n").unwrap();
+        assert_eq!(r.reload_once(ReloadTrigger::Manual).unwrap().generation, 1);
+        let corp = r.active.lock().unwrap().cfg.profiles["corp"].clone();
+        assert_eq!((corp.password, corp.password_file), (None, Some(secret)));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
