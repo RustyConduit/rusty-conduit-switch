@@ -216,7 +216,7 @@ When the owning doc lies inside a nested root, make the update there — but say
 ## Project Rules
 
 - Single Rust crate (`Cargo.toml`): library `rusty_conduit_switch` (`src/lib.rs`) plus binary `rusty-conduit-switch` (`src/main.rs`, a one-line call to `main_entry()`).
-- The proxy engine (routing model, router, upstream dialers, HTTP/SOCKS engines, MITM, listeners/mux, filter, logging) lives in the external crate `rusty-conduit-engine`, pinned in `Cargo.toml` (tag `v0.9.0`, with `default-features = false` and the `cli-support` and `import` features) and re-exported from `src/lib.rs`. Engine behavior changes belong in that repository, not here; this crate owns CLI/config, hot-reload, subcommands, and import.
+- The proxy engine (routing model, router, upstream dialers, HTTP/SOCKS engines, MITM, listeners/mux, filter, logging) lives in the external crate `rusty-conduit-engine`, pinned in `Cargo.toml` (tag `v0.9.1`, with `default-features = false` and the `cli-support` and `import` features) and re-exported from `src/lib.rs`. Engine behavior changes belong in that repository, not here; this crate owns CLI/config, hot-reload, subcommands, and import.
 - Config precedence is fixed: CLI flags > `RUSTY_CONDUIT_SWITCH_*` env vars > `--config` TOML > defaults.
 - HTTPS MITM stays opt-in and never auto-generates a CA.
 - Blocklists: this tool reads list files (`--block-list` / `block_lists`) and never downloads them. Next to a list, `--allow` holds exceptions only and is never an allowlist. A hot-reload that changes `block_lists` fails closed: one unusable file rejects the whole reload.
