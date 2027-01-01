@@ -6,7 +6,7 @@
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: phase-0003
+- Last completed phase: phase-0004
 
 ## Execution
 - Execution mode: delegated
@@ -27,13 +27,13 @@
 - [done] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
 - [done] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
 - [done] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
-- [ongoing] phase-0004 — Update DOX contracts and run full verification
+- [done] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0004 executing
-- Next role: executor
-- Next action: finish phase-0004
-- Last verified evidence: planner verified phase-0003 diff (91b2c03, +1 line Cargo.lock) and re-ran verify suite (77 unit + 11 hot_reload tests, PURE_RUST_CRYPTO_OK)
+- Current position: phase-0004 done
+- Next role: planner
+- Next action: review phase-0004 and continue
+- Last verified evidence: full verification suite exited 0 in phase-0004 (96 unit + 84 integration tests, PURE_RUST_CRYPTO_OK)
 - Blockers: none
 
 ## Review
@@ -52,3 +52,4 @@
 - planner accepted phase-0002 and delegated phase-0003 to herdr-subagent claude (opus, effort=high)
 - phase-0003 done: config file (4 MiB), MITM passphrase file and profile password files (64 KiB) must be bounded regular files, read into wiped buffers
 - planner accepted phase-0003 and delegated phase-0004 to herdr-subagent claude (opus, effort=high)
+- phase-0004 done: `DOX.md` and `tests/DOX.md` match phases 1-3; full verification suite passed

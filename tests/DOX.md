@@ -24,8 +24,8 @@ Owns `tests/`. Behavior under test is owned by `../src/` (and the `rusty-conduit
 - **Upstream dialers** — dialers against mock HTTP / SOCKS proxies, remote DNS. Start: `upstream_proxies.rs`.
 - **Listener layout & multiplexing** — single-port mux, separate listeners, port `0` disabling. Start: `mux_port.rs`.
 - **HTTPS MITM** — MITM over `direct`, SOCKS5, and HTTP `CONNECT` upstreams, access records. Start: `mitm_proxy.rs`.
-- **Hot-reload** — live rule/profile swaps, invalid-config preservation, watcher, `SIGHUP`, tunnel survival, blocklist files added or replaced while running. Start: `hot_reload.rs`.
-- **AirSwitch import** — `.bak` fixtures to TOML, round-trip through `validate` / `test-route`, `-o` overwrite protection. Start: `airswitch_import.rs`.
+- **Hot-reload** — live rule/profile swaps, invalid-config preservation, watcher (including reloads during continuous saves), `SIGHUP`, tunnel survival, blocklist files added or replaced while running. Start: `hot_reload.rs`.
+- **AirSwitch import** — `.bak` fixtures to TOML, round-trip through `validate` / `test-route`, `-o` overwrite protection, private (`0o600`) output, and `--force` replacing a symlink without touching its target. Start: `airswitch_import.rs`.
 
 ## Child DOX Index
 - (none)
