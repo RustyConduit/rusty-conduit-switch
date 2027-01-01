@@ -499,6 +499,41 @@ async fn watch_config_sees_atomic_rename_over_save() {
     }
 }
 
+#[tokio::test]
+async fn watch_config_reloads_during_continuous_saves() {
+    let echo = echo_server().await;
+    // Ten times this is the longest wait for a pause between two changes.
+    let header = "watch_config = true\nwatch_debounce = \"300ms\"\n";
+    let proxy = Proxy::start("busy", &format!("{header}{}", port_rule(echo, "block"))).await;
+    let tasks = rusty_conduit_switch::start_reload_triggers(
+        Arc::clone(&proxy.reloader),
+        &proxy.cfg,
+        proxy.token.clone(),
+        &Logger::with_writer(LogLevel::Quiet, Box::new(std::io::sink())),
+    );
+    assert!(!tasks.is_empty());
+    // Give the platform watcher a moment to arm.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Save far more often than the debounce, until the new rule applies.
+    let changed = format!("{header}{}", port_rule(echo, "direct"));
+    let saves = async {
+        loop {
+            proxy.save_atomically(&changed);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        () = proxy.wait_profile(echo, "direct") => {}
+        () = saves => unreachable!("saves never end"),
+    }
+
+    proxy.stop().await;
+    for t in tasks {
+        tokio::time::timeout(IO_TIMEOUT, t).await.unwrap().unwrap();
+    }
+}
+
 /// `SIGHUP` reaches every handler in the process, so only one test may use it at a time.
 #[cfg(unix)]
 static SIGHUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

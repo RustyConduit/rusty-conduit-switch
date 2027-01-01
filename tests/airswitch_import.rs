@@ -504,6 +504,71 @@ fn binary_output_flag_refuses_overwrite_without_force() {
     assert_eq!(std::fs::read_to_string(output.path()).unwrap(), first);
 }
 
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_output_file_is_private() {
+    let input = TempPath::with("m.bak", FULL_BAK);
+    let output = TempPath::new("m.toml");
+    let (code, _, err) = bin(&["import-airswitch", input.str(), "-o", output.str()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(mode(output.path()), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_force_makes_an_existing_file_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let input = TempPath::with("p.bak", FULL_BAK);
+    let output = TempPath::with("p.toml", "# old\n");
+    std::fs::set_permissions(output.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, _, err) = bin(&[
+        "import-airswitch",
+        input.str(),
+        "-o",
+        output.str(),
+        "--force",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(mode(output.path()), 0o600);
+    let text = std::fs::read_to_string(output.path()).unwrap();
+    assert!(text.contains("[routing]"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_force_replaces_a_symlink_and_keeps_its_target() {
+    let input = TempPath::with("l.bak", FULL_BAK);
+    let target = TempPath::with("l-target.toml", "# target\n");
+    let link = TempPath::new("l.toml");
+    std::os::unix::fs::symlink(target.path(), link.path()).unwrap();
+
+    let (code, _, err) = bin(&["import-airswitch", input.str(), "-o", link.str()]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("refusing to overwrite"), "{err}");
+    assert!(std::fs::symlink_metadata(link.path()).unwrap().is_symlink());
+
+    let (code, _, err) = bin(&["import-airswitch", input.str(), "-o", link.str(), "--force"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(std::fs::symlink_metadata(link.path()).unwrap().is_file());
+    assert_eq!(mode(link.path()), 0o600);
+    let text = std::fs::read_to_string(link.path()).unwrap();
+    assert!(text.contains("[routing]"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(target.path()).unwrap(),
+        "# target\n"
+    );
+}
+
 #[test]
 fn binary_rejects_invalid_backup() {
     let input = TempPath::with("bad.bak", "this is not a backup");
