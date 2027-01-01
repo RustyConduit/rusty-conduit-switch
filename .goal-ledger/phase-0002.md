@@ -1,6 +1,6 @@
 # phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: none
 - Goal: Reject hot-reloads when any newly added or changed `--block-list` file fails initial load, replace the unbounded watcher channel and add a max-wait debounce cap, and emit `WARN:` notices when any `https` profile sets `tls_insecure_skip_verify = true`.
