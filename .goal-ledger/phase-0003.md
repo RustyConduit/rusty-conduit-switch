@@ -1,6 +1,6 @@
 # phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: phase-0002
 - Goal: Bound `--config` TOML (4 MiB), `--mitm-ca-passphrase-file` (64 KiB), and profile `password_file` (64 KiB) reads to regular files with zeroization of secret file buffers so startup, `validate`, and hot-reload cannot hang on FIFOs or OOM on special/giant files even while pinned to engine v0.9.0.
