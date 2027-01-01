@@ -12,7 +12,8 @@
 //! 1. `SIGHUP` on Unix whenever `--config` is set ([`Reloader::spawn_sighup`]).
 //! 2. `--watch-config` ([`Reloader::spawn_watcher`]): the `notify` crate watches the
 //!    *parent directory* of `--config` (so atomic rename-over-file saves are seen), events
-//!    are filtered to the target file name and debounced by `--watch-debounce`.
+//!    are filtered to the target file name and debounced by `--watch-debounce`. Changes that
+//!    never pause that long still reload, after ten times the debounce (at least 1 second).
 //!
 //! Validate-before-swap ([`Reloader::reload_once`]): the TOML file is re-read, the startup
 //! CLI/env overrides are re-applied ([`Config::merge`] with the original [`CliInput`]),
@@ -24,7 +25,10 @@
 //!
 //! Blocklist files (`block_lists`) are reloadable. With the same paths, a reload keeps the
 //! loaded lists and re-reads changed files at once; with other paths, it loads the new files
-//! and the old ones are dropped with the old configuration.
+//! and the old ones are dropped with the old configuration. If any file of a changed
+//! `block_lists` cannot be used (missing, unreadable, too large, or without entries), the
+//! reload is rejected: an empty list would block nothing, and would still turn an `allow`
+//! allowlist into mere exceptions.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -39,7 +43,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{CliInput, Config, ConfigError, FileConfig};
 use crate::logging::Logger;
 use crate::upstream::DialerOptions;
-use rusty_conduit_engine::cli_support::blocklists::{BlocklistFiles, REFRESH_INTERVAL};
+use rusty_conduit_engine::cli_support::blocklists::{
+    check_files, BlocklistFiles, REFRESH_INTERVAL,
+};
 
 // E2: the routing/upstream snapshot type (`RuntimeConfig` == engine `RoutingState`) and its
 // setup error now live in `rusty-conduit-engine`; the switch re-exports the aliases so the
@@ -179,6 +185,9 @@ pub enum ReloadError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Routing(#[from] RoutingSetupError),
+    /// Files of a changed `block_lists` that cannot be used, one message per file.
+    #[error("{}", .0.join("; "))]
+    BlockListFiles(Vec<String>),
 }
 
 /// Result of a successful reload.
@@ -288,6 +297,7 @@ impl Reloader {
                 self.shared.store(Arc::new(runtime));
                 // For example, a first blocklist file turns an allowlist into exceptions.
                 let known_notices = active.cfg.notices();
+                let known_warnings = active.cfg.upstream_tls_warnings();
                 let same_lists = active.cfg.block_lists == next.cfg.block_lists;
                 *active = next;
                 if let Some(files) = &active.block_lists {
@@ -306,6 +316,12 @@ impl Reloader {
                 for notice in active.cfg.notices() {
                     if !known_notices.contains(&notice) {
                         self.logger.info(notice);
+                    }
+                }
+                // The MITM settings behind the other TLS warnings are not reloadable.
+                for warning in active.cfg.upstream_tls_warnings() {
+                    if !known_warnings.contains(&warning) {
+                        self.logger.info(warning);
                     }
                 }
                 self.logger.info(format!(
@@ -337,6 +353,11 @@ impl Reloader {
         let block_lists = if cfg.block_lists == active.cfg.block_lists {
             active.block_lists.clone()
         } else {
+            // Loading only logs a bad file, which would silently drop the running lists.
+            let bad_lists = check_files(&cfg.block_lists);
+            if !bad_lists.is_empty() {
+                return Err(ReloadError::BlockListFiles(bad_lists));
+            }
             crate::load_block_lists(&cfg, &self.logger).map_err(ConfigError::BlockLists)?
         };
         let input = cfg.routing_input_with(block_lists.as_deref());
@@ -387,7 +408,8 @@ impl Reloader {
     }
 
     /// Watch the parent directory of `--config` and reload `debounce` after the last change
-    /// to the config file, until `shutdown` is cancelled.
+    /// to the config file, until `shutdown` is cancelled. Under continuous changes, reload ten
+    /// times `debounce` (at least 1 second) after the first one.
     pub fn spawn_watcher(
         self: &Arc<Self>,
         debounce: Duration,
@@ -404,13 +426,14 @@ impl Reloader {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
         };
-        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        // One slot is enough: a waiting event already stands for every later one.
+        let (tx, mut rx) = mpsc::channel::<()>(1);
         let filter_name = name.clone();
         let mut watcher =
             notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 if let Ok(event) = res {
                     if is_relevant(&event, &filter_name) {
-                        let _ = tx.send(());
+                        let _ = tx.try_send(());
                     }
                 }
             })?;
@@ -420,6 +443,7 @@ impl Reloader {
             path.display(),
             humantime::format_duration(debounce)
         ));
+        let max_wait = debounce.saturating_mul(10).max(Duration::from_secs(1));
         let this = Arc::clone(self);
         Ok(tokio::spawn(async move {
             // Keep the watcher alive for as long as the task runs.
@@ -429,13 +453,9 @@ impl Reloader {
                     () = shutdown.cancelled() => return,
                     ev = rx.recv() => if ev.is_none() { return },
                 }
-                // Debounce: wait until no further event arrives for `debounce`.
-                loop {
-                    tokio::select! {
-                        () = shutdown.cancelled() => return,
-                        () = tokio::time::sleep(debounce) => break,
-                        ev = rx.recv() => if ev.is_none() { return },
-                    }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    open = burst_end(&mut rx, debounce, max_wait) => if !open { return },
                 }
                 this.logger
                     .debug("config file changed: reloading configuration");
@@ -443,6 +463,21 @@ impl Reloader {
             }
         }))
     }
+}
+
+/// Debounce: wait until no further event arrives for `debounce`, but at most `max_wait` in
+/// total, so that continuous events cannot put off a reload forever. Returns `false` when the
+/// channel is closed.
+async fn burst_end(rx: &mut mpsc::Receiver<()>, debounce: Duration, max_wait: Duration) -> bool {
+    let quiet = async {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(debounce) => return true,
+                ev = rx.recv() => if ev.is_none() { return false },
+            }
+        }
+    };
+    tokio::time::timeout(max_wait, quiet).await.unwrap_or(true)
 }
 
 /// Errors starting the `--watch-config` watcher.
@@ -790,6 +825,50 @@ mod tests {
         ));
     }
 
+    /// Sends an event every 5 ms, `count` times, like the watcher callback does.
+    fn send_events(count: usize) -> (mpsc::Receiver<()>, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel::<()>(1);
+        let task = tokio::spawn(async move {
+            for _ in 0..count {
+                let _ = tx.try_send(());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Keep the channel open.
+            std::future::pending::<()>().await;
+        });
+        (rx, task)
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_events_is_coalesced() {
+        let (mut rx, task) = send_events(20);
+        rx.recv().await.unwrap();
+        let debounce = Duration::from_millis(500);
+        assert!(burst_end(&mut rx, debounce, Duration::from_secs(60)).await);
+        assert!(rx.try_recv().is_err(), "the whole burst is one reload");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn continuous_events_end_the_burst_after_max_wait() {
+        let (mut rx, task) = send_events(usize::MAX);
+        rx.recv().await.unwrap();
+        // Far longer than the gap between two events, so only `max_wait` can end it.
+        let debounce = Duration::from_secs(60);
+        let ended = burst_end(&mut rx, debounce, Duration::from_millis(200));
+        let ended = tokio::time::timeout(Duration::from_secs(30), ended).await;
+        assert_eq!(ended, Ok(true));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_closed_event_channel_ends_the_watcher() {
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        drop(tx);
+        let wait = Duration::from_secs(60);
+        assert!(!burst_end(&mut rx, wait, wait).await);
+    }
+
     #[test]
     fn mitm_bypass_hosts_change_requires_restart() {
         let (r, path, cap) = reloader("mitm-bypass", BASE, &[]);
@@ -819,6 +898,33 @@ mod tests {
         assert!(s.ignored.is_empty(), "{:?}", s.ignored);
         let active = r.active.lock().unwrap();
         assert!(active.cfg.routing.rules[0].bypass_mitm);
+    }
+
+    #[test]
+    fn reload_warns_once_about_a_new_insecure_https_profile() {
+        const WARNING: &str = "WARN: upstream proxy TLS certificate verification is skipped";
+        let gw = "[profiles.gw]\ntype = \"https\"\nhost = \"gw.example\"\nport = 443\n";
+        let strict = format!("{BASE}{gw}");
+        let insecure = format!("{strict}tls_insecure_skip_verify = true\n");
+        let (r, path, cap) = reloader("upstream-tls", &strict, &[]);
+        let warnings = || cap.text().matches(WARNING).count();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert_eq!(warnings(), 0, "{}", cap.text());
+
+        std::fs::write(&path, &insecure).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert_eq!(warnings(), 1, "{}", cap.text());
+        assert!(cap.text().contains("tls_insecure_skip_verify: gw"));
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert_eq!(warnings(), 1, "{}", cap.text());
+
+        // Off is silent; on again is news again.
+        std::fs::write(&path, &strict).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert_eq!(warnings(), 1, "{}", cap.text());
+        std::fs::write(&path, &insecure).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert_eq!(warnings(), 2, "{}", cap.text());
     }
 
     // ---- Blocklist files ----
@@ -941,5 +1047,83 @@ mod tests {
             assert!(denied(&r, "one.example.com") && !denied(&r, "two.example.com"));
             assert!(Arc::ptr_eq(&files, &active_lists(&r).unwrap()));
         }
+    }
+
+    #[test]
+    fn reload_to_an_unusable_block_list_keeps_the_old_lists_and_allowlist() {
+        let name = "lists-unusable";
+        let good = list_file(name, "good.txt", "good.example.com\n");
+        let other = list_file(name, "other.txt", "other.example.com\n");
+        let empty = list_file(name, "empty.txt", "# no entries\n");
+        let huge = list_file(name, "huge.txt", "huge.example.com\n");
+        // Only the length counts, so nothing needs to be written.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&huge)
+            .and_then(|f| f.set_len(128 * 1024 * 1024 + 1))
+            .unwrap();
+        let missing = good.with_file_name("missing.txt");
+        // A folder is unreadable as a file on every platform, even for root.
+        let folder = good.parent().unwrap().to_path_buf();
+        let allow = "allow = [\"ok.example.com\"]\n";
+
+        // From an allowlist: it must not become exceptions to a list that blocks nothing.
+        let (r, path, cap) = reloader(name, &format!("{allow}{BASE}"), &[]);
+        let before = r.shared().load_full();
+        for (bad, problem) in [
+            (&missing, "missing.txt: cannot read"),
+            (&folder, "not a regular file"),
+            (&empty, "empty.txt has no usable entries"),
+            (&huge, "huge.txt is larger than 128 MiB"),
+        ] {
+            // One bad file is enough, also next to a good one.
+            for lists in [vec![bad.as_path()], vec![good.as_path(), bad.as_path()]] {
+                std::fs::write(&path, with_lists(allow, &lists)).unwrap();
+                let err = r.reload_once(ReloadTrigger::Manual).unwrap_err();
+                assert!(matches!(err, ReloadError::BlockListFiles(_)), "{err:?}");
+                assert!(err.to_string().contains(problem), "{err}");
+                assert!(Arc::ptr_eq(&before, &r.shared().load_full()));
+                assert!(active_lists(&r).is_none());
+                assert!(!denied(&r, "ok.example.com") && denied(&r, "other.example"));
+            }
+        }
+        assert_eq!(
+            cap.text()
+                .matches("keeping generation=0: blocklist")
+                .count(),
+            8,
+            "{}",
+            cap.text()
+        );
+
+        // From a working list: it keeps blocking.
+        let (r, path, _cap) = reloader(name, &with_lists("", &[&good]), &[]);
+        let files = active_lists(&r).unwrap();
+        std::fs::write(&path, with_lists("", &[&good, &missing])).unwrap();
+        assert!(r.reload_once(ReloadTrigger::Manual).is_err());
+        assert_eq!(r.generation(), 0);
+        assert!(denied(&r, "good.example.com"));
+        assert!(Arc::ptr_eq(&files, &active_lists(&r).unwrap()));
+
+        // Once every file can be used, the same paths load.
+        std::fs::write(&missing, "late.example.com\n").unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(denied(&r, "good.example.com") && denied(&r, "late.example.com"));
+        std::fs::write(&path, with_lists("", &[&other])).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(!denied(&r, "good.example.com") && denied(&r, "other.example.com"));
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn unchanged_block_lists_survive_a_reload_while_a_file_is_missing() {
+        let list = list_file("lists-gone", "ads.txt", "ads.example.com\n");
+        let text = with_lists("", &[&list]);
+        let (r, path, _cap) = reloader("lists-gone", &text, &[]);
+        std::fs::remove_file(&list).unwrap();
+        std::fs::write(&path, text.replace("a.example", "b.example")).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert_eq!(route_profile(&r, "b.example"), "corp");
+        assert!(denied(&r, "ads.example.com"));
     }
 }

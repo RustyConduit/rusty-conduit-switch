@@ -1022,6 +1022,26 @@ impl Config {
         Vec::new()
     }
 
+    /// Warning about `https` profiles that do not verify their proxy's TLS certificate (empty
+    /// when all of them do). Shown at startup, by `validate`, and when a reload changes it.
+    pub fn upstream_tls_warnings(&self) -> Vec<String> {
+        let insecure: Vec<&str> = self
+            .profiles
+            .iter()
+            .filter(|(_, p)| p.kind == ProfileType::Https && p.tls_insecure_skip_verify)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if insecure.is_empty() {
+            return Vec::new();
+        }
+        vec![format!(
+            "WARN: upstream proxy TLS certificate verification is skipped for {} https \
+             profile(s) with tls_insecure_skip_verify: {}",
+            insecure.len(),
+            insecure.join(",")
+        )]
+    }
+
     /// Listener settings, independent of how this configuration was loaded.
     pub fn server_options(&self) -> ServerOptions {
         {
@@ -2481,6 +2501,73 @@ target = "direct"
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("skipped for 2"), "{w:?}");
         assert!(w[0].contains("a.example,10.0.0.0/8"), "{w:?}");
+    }
+
+    const UPSTREAM_TLS_WARNING: &str = "WARN: upstream proxy TLS certificate verification";
+
+    /// Two `https` profiles that skip verification, and one that does not.
+    const INSECURE_PROFILES: &str = "\
+        [profiles.gw_b]\ntype = \"https\"\nhost = \"b.example\"\nport = 443\n\
+        tls_insecure_skip_verify = true\n\
+        [profiles.gw_a]\ntype = \"https\"\nhost = \"a.example\"\nport = 443\n\
+        tls_insecure_skip_verify = true\n\
+        [profiles.strict]\ntype = \"https\"\nhost = \"c.example\"\nport = 443\n";
+
+    #[test]
+    fn upstream_tls_warnings_list_every_insecure_https_profile() {
+        let _env = EnvGuard::new(&[]);
+        assert!(Config::default().upstream_tls_warnings().is_empty());
+        let strict = INSECURE_PROFILES.replace("= true", "= false");
+        assert!(from_toml(&strict)
+            .unwrap()
+            .upstream_tls_warnings()
+            .is_empty());
+
+        // MITM is off: this is about the upstream proxies.
+        let w = from_toml(INSECURE_PROFILES)
+            .unwrap()
+            .upstream_tls_warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with(UPSTREAM_TLS_WARNING), "{w:?}");
+        assert!(w[0].contains("for 2 https profile(s)"), "{w:?}");
+        assert!(w[0].ends_with(": gw_a,gw_b"), "{w:?}");
+    }
+
+    #[test]
+    fn startup_and_validate_show_upstream_tls_warnings() {
+        /// A `Write` sink that can be read back.
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let _env = EnvGuard::new(&[]);
+        let strict = INSECURE_PROFILES.replace("= true", "= false");
+        for (toml, count) in [(INSECURE_PROFILES, 1), (strict.as_str(), 0)] {
+            let path = temp_file(toml);
+            let config = path.to_str().unwrap();
+
+            let (cfg, router) = crate::load_config(cli(&["--config", config])).unwrap();
+            let log = Captured::default();
+            let logger = crate::logging::Logger::with_writer(LogLevel::Info, Box::new(log.clone()));
+            crate::log_startup(&cfg, &router, &logger);
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(log.matches(UPSTREAM_TLS_WARNING).count(), count, "{log}");
+
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let input = cli(&["--config", config, "validate"]);
+            let code = crate::cmd_validate(input, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            assert_eq!(out.matches(UPSTREAM_TLS_WARNING).count(), count, "{out}");
+            fs::remove_file(&path).ok();
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: phase-0001
+- Last completed phase: phase-0002
 
 ## Execution
 - Execution mode: delegated
@@ -25,15 +25,15 @@
 
 ## Phases
 - [done] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
-- [ongoing] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
+- [done] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
 - [todo] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0002 executing
-- Next role: executor
-- Next action: finish phase-0002
-- Last verified evidence: planner verified phase-0001 diff (1f327be) and re-ran verify suite (8 import:: unit + 15 airswitch_import integration tests passed)
+- Current position: phase-0002 done
+- Next role: planner
+- Next action: review phase-0002 and continue
+- Last verified evidence: phase-0002 Verify block exits 0 (70 reload::/config:: unit tests, 11 hot_reload tests, fmt, clippy)
 - Blockers: none
 
 ## Review
@@ -48,3 +48,4 @@
 - began execution; delegated phase-0001 to herdr-subagent claude (opus, effort=high)
 - phase-0001 done: bounded .bak reads, 0o600 output, atomic --force replace
 - planner accepted phase-0001 and delegated phase-0002 to herdr-subagent claude (opus, effort=high)
+- phase-0002 done: hot-reload rejects unusable blocklist files, watcher channel and debounce bounded, `tls_insecure_skip_verify` warnings

@@ -62,7 +62,8 @@ pub fn load_config(cli: CliInput) -> Result<(Config, Router), (ConfigError, LogL
     Ok((cfg, router))
 }
 
-/// Emit the startup banner, configuration summary, `INFO` notices, and MITM upstream-TLS warnings.
+/// Emit the startup banner, configuration summary, `INFO` notices, and warnings about
+/// relaxed upstream TLS verification (MITM and `https` profiles).
 pub fn log_startup(cfg: &Config, router: &Router, logger: &Logger) {
     logger.info(format!(
         "rusty-conduit-switch v{} starting",
@@ -72,9 +73,16 @@ pub fn log_startup(cfg: &Config, router: &Router, logger: &Logger) {
     for notice in all_notices(cfg, router) {
         logger.info(notice);
     }
-    for warning in cfg.mitm_tls_warnings() {
+    for warning in tls_warnings(cfg) {
         logger.info(warning);
     }
+}
+
+/// All warnings about relaxed upstream TLS verification.
+fn tls_warnings(cfg: &Config) -> Vec<String> {
+    let mut out = cfg.mitm_tls_warnings();
+    out.extend(cfg.upstream_tls_warnings());
+    out
 }
 
 /// Configuration notices followed by `router`'s notices (URL rules on opaque tunnels).
@@ -380,7 +388,7 @@ pub fn cmd_validate(cli: CliInput, out: &mut dyn Write, err: &mut dyn Write) -> 
             for notice in notices {
                 let _ = writeln!(out, "{notice}");
             }
-            for warning in cfg.mitm_tls_warnings() {
+            for warning in tls_warnings(&cfg) {
                 let _ = writeln!(out, "{warning}");
             }
             if !settings_only {
