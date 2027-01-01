@@ -27,12 +27,12 @@
 - [done] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
 - [done] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
 - [done] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
-- [todo] phase-0004 — Update DOX contracts and run full verification
+- [ongoing] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0004 delegated
+- Current position: phase-0004 executing
 - Next role: executor
-- Next action: execute phase-0004
+- Next action: finish phase-0004
 - Last verified evidence: planner verified phase-0003 diff (91b2c03, +1 line Cargo.lock) and re-ran verify suite (77 unit + 11 hot_reload tests, PURE_RUST_CRYPTO_OK)
 - Blockers: none
 

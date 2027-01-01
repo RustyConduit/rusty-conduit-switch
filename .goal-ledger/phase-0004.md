@@ -1,6 +1,6 @@
 # phase-0004 — Update DOX contracts and run full verification
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: phase-0001, phase-0002, phase-0003
 - Goal: Refresh `DOX.md` to reflect phases 1–3 accurately and run the full `rusty-conduit-switch` CI verification suite.
