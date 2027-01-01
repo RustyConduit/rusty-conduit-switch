@@ -4,7 +4,7 @@
 - Goal ID: 20270101-switch-zero-ux-security
 - Outcome: Patch all verified zero-UX-impact security vulnerabilities and hardening gaps in `rusty-conduit-switch` (F-03, F-23, F-06, F-28, F-30) with regression tests and updated DOX contracts.
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
-- Goal status: executing
+- Goal status: awaiting-acceptance
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
 - Last completed phase: phase-0004
 
@@ -30,17 +30,17 @@
 - [done] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0004 done
+- Current position: Gate D review passed; awaiting user acceptance
 - Next role: planner
-- Next action: review phase-0004 and continue
-- Last verified evidence: full verification suite exited 0 in phase-0004 (96 unit + 84 integration tests, PURE_RUST_CRYPTO_OK)
+- Next action: present Gate D report to user for acceptance and optional squash choice
+- Last verified evidence: Gate D full verification exited 0 (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` 96 unit + 84 integration, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`, `check-pure-rust-crypto.py` PURE_RUST_CRYPTO_OK); full diff `94814ee1585f5bacda780bc2edf96a0f39e38e21..HEAD` reviewed cleanly
 - Blockers: none
 
 ## Review
-- Reviewed by: none
-- Verification result: none
-- Diff reviewed: none
-- Findings: none
+- Reviewed by: Antigravity (Gemini Neon High)
+- Verification result: PASS — `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (96 unit + 84 integration, 0 failed), `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`, and `python3 scripts/check-pure-rust-crypto.py` (`PURE_RUST_CRYPTO_OK`) all exited 0
+- Diff reviewed: `94814ee1585f5bacda780bc2edf96a0f39e38e21..HEAD` read in full (15 files changed, 0 scope drift)
+- Findings: none blocking (note: pre-existing `FileConfig::from_toml_str` quotes offending lines on TOML syntax errors, documented in `DOX.md`; user-facing `docs/USER-GUIDE-ADVANCED.md` deferred to release docs pass)
 
 ## Log
 - created ledger with 4 phases
@@ -53,3 +53,4 @@
 - phase-0003 done: config file (4 MiB), MITM passphrase file and profile password files (64 KiB) must be bounded regular files, read into wiped buffers
 - planner accepted phase-0003 and delegated phase-0004 to herdr-subagent claude (opus, effort=high)
 - phase-0004 done: `DOX.md` and `tests/DOX.md` match phases 1-3; full verification suite passed
+- Gate D review passed: full verification green, full diff reviewed with 0 scope drift; set status to awaiting-acceptance
