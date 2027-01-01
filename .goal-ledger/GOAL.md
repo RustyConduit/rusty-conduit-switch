@@ -1,0 +1,47 @@
+# GOAL — Switch CLI Zero-UX-Impact Security Hardening
+
+## Goal
+- Goal ID: 20270101-switch-zero-ux-security
+- Outcome: Patch all verified zero-UX-impact security vulnerabilities and hardening gaps in `rusty-conduit-switch` (F-03, F-23, F-06, F-28, F-30) with regression tests and updated DOX contracts.
+- Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
+- Goal status: approved
+- Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
+- Last completed phase: none
+
+## Execution
+- Execution mode: delegated
+- Planner tier: Antigravity (Gemini Neon High)
+- Executor tier: herdr-subagent claude (opus, effort=high)
+- Full verification: cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked && python3 scripts/check-pure-rust-crypto.py
+
+## Git
+- Repository: yes
+- Strategy: isolated-branch
+- Starting branch: main
+- Work branch: goal/20270101-switch-zero-ux-security
+- Baseline commit: 94814ee1585f5bacda780bc2edf96a0f39e38e21
+- Starting upstream at start: origin/main@94814ee1585f5bacda780bc2edf96a0f39e38e21
+- Work upstream at start: none
+
+## Phases
+- [todo] phase-0001 — Harden import-airswitch file permissions, atomic --force, and bounded .bak reads (F-03, F-28)
+- [todo] phase-0002 — Fail closed on bad hot-reload blocklists, bound watcher channel/debounce, and warn on tls_insecure_skip_verify (F-23, F-06, F-30)
+- [todo] phase-0003 — Bound TOML config, passphrase, and password_file reads with zeroization (F-28, F-30)
+- [todo] phase-0004 — Update DOX contracts and run full verification
+
+## Handoff
+- Current position: approved on goal/20270101-switch-zero-ux-security
+- Next role: planner
+- Next action: begin execution and delegate phase-0001
+- Last verified evidence: validate_goal_ledger.py passed (4 phases, 0 warnings)
+- Blockers: none
+
+## Review
+- Reviewed by: none
+- Verification result: none
+- Diff reviewed: none
+- Findings: none
+
+## Log
+- created ledger with 4 phases
+- user approved Gates A-C; created isolated branch goal/20270101-switch-zero-ux-security from main@94814ee1585f5bacda780bc2edf96a0f39e38e21
