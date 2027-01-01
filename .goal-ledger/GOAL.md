@@ -30,10 +30,10 @@
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0001 done
-- Next role: planner
-- Next action: review phase-0001 and continue
-- Last verified evidence: phase-0001 `## Verify` all exit 0 (fmt, clippy, 8 import:: unit tests, 15 airswitch_import tests)
+- Current position: phase-0002 delegated
+- Next role: executor
+- Next action: execute phase-0002
+- Last verified evidence: planner verified phase-0001 diff (1f327be) and re-ran verify suite (8 import:: unit + 15 airswitch_import integration tests passed)
 - Blockers: none
 
 ## Review
@@ -47,3 +47,4 @@
 - user approved Gates A-C; created isolated branch goal/20270101-switch-zero-ux-security from main@94814ee1585f5bacda780bc2edf96a0f39e38e21
 - began execution; delegated phase-0001 to herdr-subagent claude (opus, effort=high)
 - phase-0001 done: bounded .bak reads, 0o600 output, atomic --force replace
+- planner accepted phase-0001 and delegated phase-0002 to herdr-subagent claude (opus, effort=high)
