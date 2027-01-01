@@ -4,7 +4,7 @@
 - Goal ID: 20270101-switch-zero-ux-security
 - Outcome: Patch all verified zero-UX-impact security vulnerabilities and hardening gaps in `rusty-conduit-switch` (F-03, F-23, F-06, F-28, F-30) with regression tests and updated DOX contracts.
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
-- Goal status: awaiting-acceptance
+- Goal status: completed
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
 - Last completed phase: phase-0004
 
@@ -30,9 +30,9 @@
 - [done] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: Gate D review passed; awaiting user acceptance
+- Current position: completed
 - Next role: planner
-- Next action: present Gate D report to user for acceptance and optional squash choice
+- Next action: none
 - Last verified evidence: Gate D full verification exited 0 (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` 96 unit + 84 integration, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`, `check-pure-rust-crypto.py` PURE_RUST_CRYPTO_OK); full diff `94814ee1585f5bacda780bc2edf96a0f39e38e21..HEAD` reviewed cleanly
 - Blockers: none
 
@@ -54,3 +54,4 @@
 - planner accepted phase-0003 and delegated phase-0004 to herdr-subagent claude (opus, effort=high)
 - phase-0004 done: `DOX.md` and `tests/DOX.md` match phases 1-3; full verification suite passed
 - Gate D review passed: full verification green, full diff reviewed with 0 scope drift; set status to awaiting-acceptance
+- user accepted goal (kept commits on isolated branch goal/20270101-switch-zero-ux-security); marked completed
