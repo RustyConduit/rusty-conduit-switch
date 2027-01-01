@@ -38,9 +38,9 @@ use config::{resolve_password_files, CliInput, Command, Config, ConfigError, Inb
 use http::ErrorPageTemplate;
 use logging::{AccessLogConfig, AccessLogger, LogLevel, Logger};
 use router::{ParsedTarget, RouteRequest, Router};
-use rusty_conduit_engine::blocklist::BlocklistError;
+use rusty_conduit_engine::auth::InboundAuth;
 use rusty_conduit_engine::cli_support::blocklists::{
-    check_files, BlocklistFiles, REFRESH_INTERVAL,
+    check_files, BlocklistFiles, BlocklistLoadError, REFRESH_INTERVAL,
 };
 #[cfg(test)]
 use server::StubHandlers;
@@ -63,7 +63,7 @@ pub fn load_config(cli: CliInput) -> Result<(Config, Router), (ConfigError, LogL
 }
 
 /// Emit the startup banner, configuration summary, `INFO` notices, and warnings about
-/// relaxed upstream TLS verification (MITM and `https` profiles).
+/// relaxed upstream TLS verification (MITM and `https` profiles) and exposed secrets.
 pub fn log_startup(cfg: &Config, router: &Router, logger: &Logger) {
     logger.info(format!(
         "rusty-conduit-switch v{} starting",
@@ -73,15 +73,20 @@ pub fn log_startup(cfg: &Config, router: &Router, logger: &Logger) {
     for notice in all_notices(cfg, router) {
         logger.info(notice);
     }
-    for warning in tls_warnings(cfg) {
+    for warning in warnings(cfg, true) {
         logger.info(warning);
     }
 }
 
-/// All warnings about relaxed upstream TLS verification.
-fn tls_warnings(cfg: &Config) -> Vec<String> {
+/// The `WARN:` lines of startup and `validate`. `look_at_files` adds those about the permissions
+/// of secret files.
+fn warnings(cfg: &Config, look_at_files: bool) -> Vec<String> {
     let mut out = cfg.mitm_tls_warnings();
     out.extend(cfg.upstream_tls_warnings());
+    out.extend(cfg.inline_secret_warnings());
+    if look_at_files {
+        out.extend(cfg.secret_file_warnings());
+    }
     out
 }
 
@@ -93,15 +98,21 @@ pub fn all_notices(cfg: &Config, router: &Router) -> Vec<String> {
 }
 
 /// Read the `--block-list` files, or return `None` when there are none. A file that cannot be
-/// used is logged, not returned as an error. Does not start the refresh task. Blocking.
+/// used is an error, because its list would block nothing; with `allow_missing_block_list` it is
+/// only logged. Does not start the refresh task. Blocking.
 pub fn load_block_lists(
     cfg: &Config,
     logger: &Logger,
-) -> Result<Option<Arc<BlocklistFiles>>, BlocklistError> {
+) -> Result<Option<Arc<BlocklistFiles>>, BlocklistLoadError> {
     if cfg.block_lists.is_empty() {
         return Ok(None);
     }
-    BlocklistFiles::load(&cfg.block_lists, logger).map(Some)
+    let files = if cfg.allow_missing_block_list {
+        BlocklistFiles::load(&cfg.block_lists, logger)?
+    } else {
+        BlocklistFiles::load_strict(&cfg.block_lists, logger)?
+    };
+    Ok(Some(files))
 }
 
 /// Run the proxy server with an already-validated configuration and the [`Router`]
@@ -131,11 +142,14 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
         }
     };
 
-    let dialer_opts = upstream::DialerOptions::default();
+    // Every reload builds its dialers from the same options, so they all share this guard.
+    let self_loop_guard = Arc::new(net::SelfLoopGuard::new());
+    let mut dialer_opts = upstream::DialerOptions::default();
+    dialer_opts.self_loop_guard = Some(Arc::clone(&self_loop_guard));
     let block_lists = match load_block_lists(&cfg, &logger) {
         Ok(files) => files,
         Err(e) => {
-            logger.fatal(format!("config invalid: {}", ConfigError::BlockLists(e)));
+            logger.fatal(format!("config invalid: {e}"));
             let _ = access.shutdown().await;
             logger.flush();
             return ExitCode::from(EXIT_FATAL);
@@ -164,6 +178,15 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
     if let Some(files) = &block_lists {
         files.spawn_refresh(REFRESH_INTERVAL, logger.clone());
     }
+    let auth = match cfg.auth.resolve() {
+        Ok(auth) => auth,
+        Err(e) => {
+            logger.fatal(format!("config invalid: {e}"));
+            let _ = access.shutdown().await;
+            logger.flush();
+            return ExitCode::from(EXIT_FATAL);
+        }
+    };
     let mitm_state = match cfg
         .resolved_mitm_options()
         .map_err(mitm::MitmError::from)
@@ -192,6 +215,7 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
     let engines = build_engines(
         Arc::clone(&routing),
         &cfg,
+        auth,
         mitm_state.as_ref(),
         error_page,
         &access,
@@ -207,6 +231,7 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
             return ExitCode::from(EXIT_FATAL);
         }
     };
+    server.register_self_loop_guard(&self_loop_guard);
     // The leaf-certificate reaper runs only when MITM is enabled and stops on shutdown.
     let reaper = mitm_state.as_ref().map(|m| {
         m.cache
@@ -263,12 +288,14 @@ pub async fn run(cfg: Config, router: Router, cli: CliInput, logger: Logger) -> 
     code
 }
 
-/// Build the routed HTTP and SOCKS engines over `routing`, with the loaded `error_page`
-/// template (or the built-in page) for proxy-generated HTTP errors, HTTPS interception when
-/// `mitm` is present, and the SOCKS web guard when `--socks-block-web` is set.
+/// Build the routed HTTP and SOCKS engines over `routing`, requiring `auth` from every client if
+/// present, with the loaded `error_page` template (or the built-in page) for proxy-generated
+/// HTTP errors, HTTPS interception when `mitm` is present, and the SOCKS web guard when
+/// `--socks-block-web` is set.
 pub fn build_engines(
     routing: SharedRouting,
     cfg: &Config,
+    auth: Option<InboundAuth>,
     mitm: Option<&mitm::MitmState>,
     error_page: ErrorPageTemplate,
     access: &AccessLogger,
@@ -280,6 +307,13 @@ pub fn build_engines(
     // Only proxy-generated errors use the template; upstream responses pass through untouched.
     let mut engines = EngineHandlers::from_routing(routing, access.clone(), logger.clone())
         .with_error_page(error_page);
+    if let Some(auth) = auth {
+        logger.info(format!(
+            "inbound authentication enabled: user {:?}; SOCKS4 clients are refused",
+            auth.username()
+        ));
+        engines = engines.with_auth(Some(auth));
+    }
     if let Some(m) = mitm {
         logger.info(format!(
             "MITM enabled: CA \"{}\" valid until {}; leaf certificate TTL {}",
@@ -337,11 +371,10 @@ fn load_subcommand_config(
     load_config(cli).map_err(|(e, _)| e)
 }
 
-/// `validate --config <PATH>`: exit 0 when the configuration is valid, 1 otherwise.
 /// The offline checks startup would fail on (see [`preflight`]), in startup order: the
-/// access logs, the blocklist files (a bad one does not stop the proxy, but is reported here),
-/// the routing state (which resolves every upstream password), the MITM CA, and the
-/// `--error-page` template.
+/// access logs, the blocklist files (unless `allow_missing_block_list`), the routing state (which
+/// resolves every upstream password), the inbound password, the MITM CA, and the `--error-page`
+/// template.
 pub fn preflight_checks(cfg: &Config, router: Router) -> Result<(), String> {
     if let Some(path) = &cfg.http_access_log {
         preflight::check_log_path("--http-access-log", path)?;
@@ -349,14 +382,17 @@ pub fn preflight_checks(cfg: &Config, router: Router) -> Result<(), String> {
     if let Some(path) = &cfg.socks_log {
         preflight::check_log_path("--socks-log", path)?;
     }
-    let bad_lists = check_files(&cfg.block_lists);
-    if !bad_lists.is_empty() {
-        return Err(bad_lists.join("; "));
+    if !cfg.allow_missing_block_list {
+        let bad_lists = check_files(&cfg.block_lists);
+        if !bad_lists.is_empty() {
+            return Err(bad_lists.join("; "));
+        }
     }
     let mut input = cfg.routing_input();
     resolve_password_files(&mut input).map_err(|e| e.to_string())?;
     RoutingState::from_router(router, &input, upstream::DialerOptions::default())
         .map_err(|e| e.to_string())?;
+    cfg.auth.resolve().map_err(|e| e.to_string())?;
     let mitm_options = cfg
         .resolved_mitm_options()
         .map_err(|e| format!("MITM setup failed: {e}"))?;
@@ -364,6 +400,7 @@ pub fn preflight_checks(cfg: &Config, router: Router) -> Result<(), String> {
     cfg.error_page_template().map(|_| ())
 }
 
+/// `validate --config <PATH>`: exit 0 when the configuration is valid, 1 otherwise.
 pub fn cmd_validate(cli: CliInput, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let settings_only = matches!(
         cli.args.command,
@@ -394,10 +431,14 @@ pub fn cmd_validate(cli: CliInput, out: &mut dyn Write, err: &mut dyn Write) -> 
             for notice in notices {
                 let _ = writeln!(out, "{notice}");
             }
-            for warning in tls_warnings(&cfg) {
+            for warning in warnings(&cfg, !settings_only) {
                 let _ = writeln!(out, "{warning}");
             }
             if !settings_only {
+                // With allow_missing_block_list, the preflight checks let these pass.
+                for problem in check_files(&cfg.block_lists) {
+                    let _ = writeln!(out, "WARN: {problem}");
+                }
                 if let Some(notice) =
                     preflight::fd_limit_notice(cfg.max_connections, "--max-connections")
                 {
@@ -414,16 +455,17 @@ pub fn cmd_validate(cli: CliInput, out: &mut dyn Write, err: &mut dyn Write) -> 
 }
 
 /// `router` compiled again with the `--block-list` files, if there are any. Files that cannot
-/// be used become warnings on `err`, because they do not stop the proxy either.
+/// be used become warnings on `err`: the routes can be tried out before the lists are there.
 fn compile_with_block_lists(
     cfg: &Config,
     router: Router,
     err: &mut dyn Write,
 ) -> Result<Router, ConfigError> {
-    let quiet = Logger::stderr(LogLevel::Quiet);
-    let Some(files) = load_block_lists(cfg, &quiet).map_err(ConfigError::BlockLists)? else {
+    if cfg.block_lists.is_empty() {
         return Ok(router);
-    };
+    }
+    let quiet = Logger::stderr(LogLevel::Quiet);
+    let files = BlocklistFiles::load(&cfg.block_lists, &quiet).map_err(ConfigError::BlockLists)?;
     for message in check_files(&cfg.block_lists) {
         let _ = writeln!(err, "warning: {message}");
     }
@@ -940,7 +982,15 @@ mod tests {
                 .shared();
 
         let template = cfg.error_page_template().unwrap();
-        let engines = build_engines(Arc::clone(&routing), &cfg, None, template, &access, &logger);
+        let engines = build_engines(
+            Arc::clone(&routing),
+            &cfg,
+            None,
+            None,
+            template,
+            &access,
+            &logger,
+        );
         let installed = engines.http_engine().error_page();
         assert!(!installed.is_builtin());
         assert_eq!(
@@ -952,6 +1002,7 @@ mod tests {
         let engines = build_engines(
             routing,
             &default_cfg,
+            None,
             None,
             default_cfg.error_page_template().unwrap(),
             &access,
@@ -1027,5 +1078,54 @@ mod tests {
             rejected_everywhere(cfg, &expected).await;
         }
         std::fs::remove_file(&files[0].0).ok();
+    }
+
+    #[test]
+    fn validate_checks_inbound_auth_and_warns_about_exposed_secrets() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let validate = |text: &str, extra: &[&str]| {
+            let cfg = temp_toml("validate-auth", text);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::Permissions::from_mode(0o644);
+                std::fs::set_permissions(&cfg, mode).unwrap();
+            }
+            let mut args = vec!["validate", "--config", cfg.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = cmd_validate(cli(&args), &mut out, &mut err);
+            std::fs::remove_file(cfg).ok();
+            let text = |bytes| String::from_utf8(bytes).unwrap();
+            (code, text(out), text(err))
+        };
+        let missing = "[auth]\nusername = \"alice\"\npassword_file = \"/nonexistent/pw\"\n";
+        let (code, _, err) = validate(missing, &[]);
+        assert_eq!(code, EXIT_FATAL);
+        assert!(err.contains("cannot read the password"), "{err}");
+        assert_eq!(validate(missing, &["--settings-only"]).0, 0);
+
+        let inline = "[auth]\nusername = \"alice\"\npassword = \"canary-secret\"\n";
+        for (extra, looks_at_files) in [(&[][..], true), (&["--settings-only"][..], false)] {
+            let (code, out, err) = validate(inline, extra);
+            assert_eq!(code, 0, "{err}");
+            assert!(
+                out.contains("WARN: auth.password is set in clear text in the config file"),
+                "{out}"
+            );
+            let open = out.contains("WARN: --config ") && out.contains("accessible to other users");
+            assert_eq!(open, looks_at_files && cfg!(unix), "{out}");
+            assert!(!out.contains("canary-secret"), "{out}");
+        }
+
+        let (code, out, err) = validate(
+            "allow_missing_block_list = true\nblock_lists = [\"/nonexistent/ads.txt\"]\n",
+            &[],
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("WARN: blocklist ads.txt: cannot read"),
+            "{out}"
+        );
     }
 }

@@ -32,7 +32,7 @@ Multi-arch images (`linux/amd64` and `linux/arm64`, based on Ubuntu 26.04 LTS) a
 GitHub Container Registry on each release:
 
 ```sh
-# Publish to host loopback only (recommended: there is no inbound authentication)
+# Publish to host loopback only (recommended: inbound authentication is off by default)
 docker run --rm \
   -p 127.0.0.1:3128:3128 \
   -p 127.0.0.1:1080:1080 \
@@ -257,12 +257,15 @@ before any routing rule:
 # Block ad domains and one network
 rusty-conduit-switch --config config.toml --block "*.ads.example,10.99.0.0/16"
 
+# Block loopback, LAN, link-local, and CGNAT ranges
+rusty-conduit-switch --config config.toml --block-private
+
 # Allow only specific domains
 rusty-conduit-switch --config config.toml --allow example.com,*.example.org
 ```
 
-> **Warning:** `--allow` on its own is an allowlist. Together with a blocklist file (next
-> section), its rules are only exceptions, and every other destination is allowed.
+> **Warning:** `--allow` on its own is an allowlist. Together with `--block-private` or a blocklist
+> file (next section), its rules are only exceptions, and every other destination is allowed.
 
 ### Block ads, trackers and malware with blocklists
 
@@ -281,6 +284,8 @@ few domains, a `--block` rule is still the simplest way.
   `--allow shop.example.com`; IP and CIDR rules do not work as exceptions to a list.
 - **Updates:** the proxy never downloads lists itself. Download the file again, and the proxy
   uses the new version within 60 seconds, without a restart.
+- **Missing files:** the proxy refuses to start while a list file is missing or empty. If yours
+  arrive later, see [Blocklist files](USER-GUIDE-ADVANCED.md#blocklist-files).
 
 What blocklists do not cover:
 
@@ -293,11 +298,14 @@ has more on choosing lists and updating them on a schedule.
 
 ### Listen on your LAN
 
+Require a password, so that not everyone on the network can use the proxy:
+
 ```sh
-rusty-conduit-switch --config config.toml --bind 0.0.0.0
+printf '%s\n' 'a long random password' > proxy.pass && chmod 600 proxy.pass
+rusty-conduit-switch --config config.toml --bind 0.0.0.0 --auth-user alice --auth-password-file proxy.pass
 ```
 
-> **Note:** There is **no inbound authentication**. Binding to a non-loopback address prints a security notice at startup. Restrict access with your firewall and keep `--max-connections` bounded (see [Performance, Footprint & Sizing](PERFORMANCE-AND-SIZING.md)).
+> **Note:** Without `--auth-user` there is **no inbound authentication**. The password crosses the network in clear text, and SOCKS4 clients are refused ([Inbound authentication](USER-GUIDE-ADVANCED.md#inbound-authentication)). Binding to a non-loopback address prints a security notice at startup. Restrict access with your firewall and keep `--max-connections` bounded (see [Performance, Footprint & Sizing](PERFORMANCE-AND-SIZING.md)).
 
 ### Reload without a restart
 
