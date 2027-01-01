@@ -4,7 +4,7 @@
 - Goal ID: 20270101-switch-zero-ux-security
 - Outcome: Patch all verified zero-UX-impact security vulnerabilities and hardening gaps in `rusty-conduit-switch` (F-03, F-23, F-06, F-28, F-30) with regression tests and updated DOX contracts.
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
-- Goal status: approved
+- Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
 - Last completed phase: none
 
@@ -30,10 +30,10 @@
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: approved on goal/20270101-switch-zero-ux-security
-- Next role: planner
-- Next action: begin execution and delegate phase-0001
-- Last verified evidence: validate_goal_ledger.py passed (4 phases, 0 warnings)
+- Current position: phase-0001 delegated
+- Next role: executor
+- Next action: execute phase-0001
+- Last verified evidence: goal-ledger(approve) committed on goal/20270101-switch-zero-ux-security
 - Blockers: none
 
 ## Review
@@ -45,3 +45,4 @@
 ## Log
 - created ledger with 4 phases
 - user approved Gates A-C; created isolated branch goal/20270101-switch-zero-ux-security from main@94814ee1585f5bacda780bc2edf96a0f39e38e21
+- began execution; delegated phase-0001 to herdr-subagent claude (opus, effort=high)
