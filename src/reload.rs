@@ -28,7 +28,12 @@
 //! and the old ones are dropped with the old configuration. If any file of a changed
 //! `block_lists` cannot be used (missing, unreadable, too large, or without entries), the
 //! reload is rejected: an empty list would block nothing, and would still turn an `allow`
-//! allowlist into mere exceptions.
+//! allowlist into mere exceptions. With `allow_missing_block_list`, the reload goes ahead as
+//! startup does, and `allow` stays an allowlist until a reload finds every file usable.
+//!
+//! Inbound authentication (`[auth]`) is not reloadable: the listeners keep the credentials they
+//! started with. The dialer options given to [`Reloader::new`] are reused for every snapshot, so
+//! a self-loop guard in them keeps covering the bound listeners.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -44,7 +49,7 @@ use crate::config::{resolve_password_files, CliInput, Config, ConfigError, FileC
 use crate::logging::Logger;
 use crate::upstream::DialerOptions;
 use rusty_conduit_engine::cli_support::blocklists::{
-    check_files, BlocklistFiles, REFRESH_INTERVAL,
+    check_files, BlocklistFiles, BlocklistLoadError, REFRESH_INTERVAL,
 };
 
 // E2: the routing/upstream snapshot type (`RuntimeConfig` == engine `RoutingState`) and its
@@ -58,7 +63,7 @@ pub use rusty_conduit_engine::routing::{RoutingSetupError, RuntimeConfig, Shared
 // ---------------------------------------------------------------------------
 
 /// Names of the non-reloadable fields whose values differ between `active` and `new`
-/// (`bind`, `http_port`, `socks_port`, `max_connections`, `watch_*`, `mitm.*`,
+/// (`bind`, `http_port`, `socks_port`, `auth`, `max_connections`, `watch_*`, `mitm.*`,
 /// `socks_block_web`, `error_page`, `logging.*`).
 pub fn non_reloadable_changes(active: &Config, new: &Config) -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -70,6 +75,7 @@ pub fn non_reloadable_changes(active: &Config, new: &Config) -> Vec<&'static str
     check(active.bind != new.bind, "bind");
     check(active.http_port != new.http_port, "http_port");
     check(active.socks_port != new.socks_port, "socks_port");
+    check(active.auth != new.auth, "auth");
     check(
         active.max_connections != new.max_connections,
         "max_connections",
@@ -129,6 +135,7 @@ pub fn pin_non_reloadable(active: &Config, new: Config) -> Config {
         bind: active.bind,
         http_port: active.http_port,
         socks_port: active.socks_port,
+        auth: active.auth.clone(),
         max_connections: active.max_connections,
         mitm_ca_cert: active.mitm_ca_cert.clone(),
         mitm_ca_key: active.mitm_ca_key.clone(),
@@ -147,8 +154,18 @@ pub fn pin_non_reloadable(active: &Config, new: Config) -> Config {
         http_access_log: active.http_access_log.clone(),
         socks_log: active.socks_log.clone(),
         passphrase_from_cli: active.passphrase_from_cli,
+        auth_password_from_cli: active.auth_password_from_cli,
         ..new
     }
+}
+
+/// The startup warnings that a reload can change. Those about MITM settings cannot, but the
+/// config file may now hold a passphrase.
+fn reloadable_warnings(cfg: &Config) -> Vec<String> {
+    let mut out = cfg.upstream_tls_warnings();
+    out.extend(cfg.inline_secret_warnings());
+    out.extend(cfg.secret_file_warnings());
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +205,16 @@ pub enum ReloadError {
     /// Files of a changed `block_lists` that cannot be used, one message per file.
     #[error("{}", .0.join("; "))]
     BlockListFiles(Vec<String>),
+}
+
+impl From<BlocklistLoadError> for ReloadError {
+    fn from(err: BlocklistLoadError) -> Self {
+        match err {
+            BlocklistLoadError::Lists(e) => ConfigError::BlockLists(e).into(),
+            BlocklistLoadError::Files(problems) => Self::BlockListFiles(problems),
+            other => Self::BlockListFiles(vec![other.to_string()]),
+        }
+    }
 }
 
 /// Result of a successful reload.
@@ -297,7 +324,7 @@ impl Reloader {
                 self.shared.store(Arc::new(runtime));
                 // For example, a first blocklist file turns an allowlist into exceptions.
                 let known_notices = active.cfg.notices();
-                let known_warnings = active.cfg.upstream_tls_warnings();
+                let known_warnings = reloadable_warnings(&active.cfg);
                 let same_lists = active.cfg.block_lists == next.cfg.block_lists;
                 *active = next;
                 if let Some(files) = &active.block_lists {
@@ -318,8 +345,7 @@ impl Reloader {
                         self.logger.info(notice);
                     }
                 }
-                // The MITM settings behind the other TLS warnings are not reloadable.
-                for warning in active.cfg.upstream_tls_warnings() {
+                for warning in reloadable_warnings(&active.cfg) {
                     if !known_warnings.contains(&warning) {
                         self.logger.info(warning);
                     }
@@ -351,14 +377,17 @@ impl Reloader {
         let ignored = non_reloadable_changes(&active.cfg, &merged);
         let cfg = pin_non_reloadable(&active.cfg, merged);
         let block_lists = if cfg.block_lists == active.cfg.block_lists {
+            // Files may be missing since the start (`allow_missing_block_list`). The filter
+            // depends on that, so look for them before it is built.
+            if let Some(files) = active.block_lists.as_ref().filter(|f| !f.all_loaded()) {
+                files.refresh(&self.logger);
+                if !cfg.allow_missing_block_list && !files.all_loaded() {
+                    return Err(ReloadError::BlockListFiles(check_files(&cfg.block_lists)));
+                }
+            }
             active.block_lists.clone()
         } else {
-            // Loading only logs a bad file, which would silently drop the running lists.
-            let bad_lists = check_files(&cfg.block_lists);
-            if !bad_lists.is_empty() {
-                return Err(ReloadError::BlockListFiles(bad_lists));
-            }
-            crate::load_block_lists(&cfg, &self.logger).map_err(ConfigError::BlockLists)?
+            crate::load_block_lists(&cfg, &self.logger)?
         };
         let mut input = cfg.routing_input_with(block_lists.as_deref());
         let router = cfg.compile_with(&input)?;
@@ -1218,5 +1247,91 @@ mod tests {
         r.reload_once(ReloadTrigger::Manual).unwrap();
         assert_eq!(route_profile(&r, "b.example"), "corp");
         assert!(denied(&r, "ads.example.com"));
+    }
+
+    #[test]
+    fn allow_missing_block_list_reloads_without_opening_the_allowlist() {
+        let name = "lists-allow-missing";
+        let good = list_file(name, "good.txt", "good.example.com\n");
+        let missing = good.with_file_name("missing.txt");
+        let strict = "allow = [\"ok.example.com\"]\n";
+        let lenient = format!("allow_missing_block_list = true\n{strict}");
+        let (r, path, cap) = reloader(name, &format!("{strict}{BASE}"), &[]);
+        assert!(denied(&r, "other.example"));
+
+        std::fs::write(&path, with_lists(&lenient, &[&good, &missing])).unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(cap.text().contains("missing.txt: cannot read"));
+        assert!(denied(&r, "good.example.com") && denied(&r, "other.example"));
+        assert!(!denied(&r, "ok.example.com"));
+
+        // Without the setting, the file that is still missing rejects the reload.
+        let running = r.shared().load_full();
+        std::fs::write(&path, with_lists(strict, &[&good, &missing])).unwrap();
+        let err = r.reload_once(ReloadTrigger::Manual).unwrap_err();
+        assert!(matches!(err, ReloadError::BlockListFiles(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("missing.txt: cannot read"),
+            "{err}"
+        );
+        assert!(Arc::ptr_eq(&running, &r.shared().load_full()));
+
+        // Once it is there, `allow` holds exceptions.
+        std::fs::write(&missing, "late.example.com\n").unwrap();
+        r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(denied(&r, "late.example.com") && !denied(&r, "other.example"));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn auth_changes_require_restart() {
+        let auth = |user: &str| {
+            format!("{BASE}[auth]\nusername = \"{user}\"\npassword = \"canary-secret\"\n")
+        };
+        let (r, path, cap) = reloader("auth", &auth("alice"), &[]);
+        for text in [auth("bob"), BASE.to_string()] {
+            std::fs::write(&path, text).unwrap();
+            let s = r.reload_once(ReloadTrigger::Manual).unwrap();
+            assert_eq!(s.ignored, ["auth"]);
+            let active = r.active.lock().unwrap();
+            assert_eq!(active.cfg.auth.username.as_deref(), Some("alice"));
+            assert!(active.cfg.auth.password.is_some());
+        }
+        assert!(!cap.text().contains("canary-secret"), "{}", cap.text());
+
+        // Half a configuration rejects the reload.
+        std::fs::write(&path, format!("{BASE}[auth]\nusername = \"bob\"\n")).unwrap();
+        let err = r.reload_once(ReloadTrigger::Manual).unwrap_err();
+        assert!(
+            matches!(err, ReloadError::Config(ConfigError::Auth(_))),
+            "{err:?}"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn block_private_hot_reloads() {
+        let (r, path, _cap) = reloader("block-private", BASE, &[]);
+        assert!(!denied(&r, "192.168.1.1"));
+        std::fs::write(&path, format!("block_private = true\n{BASE}")).unwrap();
+        let s = r.reload_once(ReloadTrigger::Manual).unwrap();
+        assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+        assert!(denied(&r, "192.168.1.1") && !denied(&r, "203.0.113.1"));
+    }
+
+    #[test]
+    fn reload_warns_once_about_a_new_inline_password() {
+        const WARNING: &str = "WARN: profiles.corp.password is set in clear text";
+        let (r, path, cap) = reloader("inline-secret", BASE, &[]);
+        let text = BASE.replace(
+            "port = 3128\n",
+            "port = 3128\nusername = \"u\"\npassword = \"canary-secret\"\n",
+        );
+        std::fs::write(&path, text).unwrap();
+        for _ in 0..2 {
+            r.reload_once(ReloadTrigger::Manual).unwrap();
+            assert_eq!(cap.text().matches(WARNING).count(), 1, "{}", cap.text());
+        }
+        assert!(!cap.text().contains("canary-secret"), "{}", cap.text());
     }
 }

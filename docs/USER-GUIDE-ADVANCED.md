@@ -44,14 +44,20 @@ environment variables accept `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`
 | `--bind <IP>` | `RUSTY_CONDUIT_SWITCH_BIND` | `bind` | `127.0.0.1` | No | IPv4 or IPv6 bind address |
 | `--http-port <PORT>` | `RUSTY_CONDUIT_SWITCH_HTTP_PORT` | `http_port` | `3128` | No | HTTP/HTTPS proxy port (`0` disables) |
 | `--socks-port <PORT>` | `RUSTY_CONDUIT_SWITCH_SOCKS_PORT` | `socks_port` | `1080` | No | SOCKS4/4a/5 port (`0` disables) |
+| `--auth-user <NAME>` | `RUSTY_CONDUIT_SWITCH_AUTH_USER` | `auth.username` | *(none)* | No | Username clients must present; needs a password ([Inbound authentication](#inbound-authentication)) |
+| `--auth-password <STR>` | `RUSTY_CONDUIT_SWITCH_AUTH_PASSWORD` | `auth.password` | *(none)* | No | Password clients must present (prefer the env var or a file) |
+| `--auth-password-file <PATH>` | `RUSTY_CONDUIT_SWITCH_AUTH_PASSWORD_FILE` | `auth.password_file` | *(none)* | No | File containing that password (trailing newline trimmed) |
+| — | — | `auth.password_env` | *(none)* | No | Name of an environment variable that holds that password |
 | `--connect-timeout <DURATION>` | `RUSTY_CONDUIT_SWITCH_CONNECT_TIMEOUT` | `connect_timeout` | `10s` | Yes | Upstream TCP connect + proxy handshake timeout, per failover attempt |
 | `--max-connections <N>` | `RUSTY_CONDUIT_SWITCH_MAX_CONNECTIONS` | `max_connections` | `4096` | No | Concurrent client connections; excess connections are closed immediately (`0` = unlimited) |
 | `--tcp-keepalive <DURATION>` | `RUSTY_CONDUIT_SWITCH_TCP_KEEPALIVE` | `tcp_keepalive` | `60s` | Yes | Idle time before TCP keepalive probes start on client and upstream sockets (`0` disables) |
 | `--tcp-keepalive-interval <DURATION>` | `RUSTY_CONDUIT_SWITCH_TCP_KEEPALIVE_INTERVAL` | `tcp_keepalive_interval` | `10s` | Yes | Time between unanswered TCP keepalive probes |
 | `--tcp-keepalive-retries <N>` | `RUSTY_CONDUIT_SWITCH_TCP_KEEPALIVE_RETRIES` | `tcp_keepalive_retries` | `5` | Yes | Unanswered TCP keepalive probes before the connection is closed |
-| `--allow <RULE>` | `RUSTY_CONDUIT_SWITCH_ALLOW` | `allow` | *(none)* | Yes | Destination allowlist; when combined with `--block` or `--block-list`, serves as exceptions to the blocklist |
+| `--allow <RULE>` | `RUSTY_CONDUIT_SWITCH_ALLOW` | `allow` | *(none)* | Yes | Destination allowlist; when combined with `--block`, `--block-private`, or `--block-list`, serves as exceptions to the blocklist |
 | `--block <RULE>` | `RUSTY_CONDUIT_SWITCH_BLOCK` | `block` | *(none)* | Yes | Destination blocklist; combine with `--allow` to carve out exceptions |
 | `--block-list <PATH>` | `RUSTY_CONDUIT_SWITCH_BLOCK_LIST` | `block_lists` | *(none)* | Yes | Blocklist file (domain list, hosts file, or AdGuard DNS filter), re-read when it changes; repeatable or comma-separated, at most 32; CLI/env replaces the TOML list |
+| `--block-private` | `RUSTY_CONDUIT_SWITCH_BLOCK_PRIVATE` | `block_private` | `false` | Yes | Block private, loopback, link-local, and CGNAT networks, as if they were `--block` rules; enabled if set in CLI/env **or** TOML |
+| `--allow-missing-block-list` | `RUSTY_CONDUIT_SWITCH_ALLOW_MISSING_BLOCK_LIST` | `allow_missing_block_list` | `false` | Yes | Start even when a `--block-list` file is missing or unusable ([Blocklist files](#blocklist-files)); enabled if set in CLI/env **or** TOML |
 | `--mitm-ca-cert <PATH>` | `RUSTY_CONDUIT_SWITCH_MITM_CA_CERT` | `mitm.ca_cert` | *(none)* | No | Path to PEM-encoded CA certificate (enables MITM with `--mitm-ca-key`) |
 | `--mitm-ca-key <PATH>` | `RUSTY_CONDUIT_SWITCH_MITM_CA_KEY` | `mitm.ca_key` | *(none)* | No | Path to PEM-encoded CA private key |
 | `--mitm-ca-p12 <PATH>` | `RUSTY_CONDUIT_SWITCH_MITM_CA_P12` | `mitm.ca_p12` | *(none)* | No | Path to PKCS#12 (`.p12`/`.pfx`) CA bundle (enables MITM) |
@@ -76,7 +82,20 @@ target gets `403 Forbidden` (HTTP) or a SOCKS rejection, and the log shows
 `status=denied_by_filter`. When both `--allow` and `--block` are set, `--block` denies matching
 destinations while `--allow` carves out exceptions to the blocklist.
 
-**Blocklist files (`--block-list`).** Each file is a downloaded list of host names to refuse, for
+**Private networks (`--block-private`).** Blocks loopback, private (RFC 1918 and IPv6 unique
+local), link-local (including the cloud metadata address `169.254.169.254`), and CGNAT networks.
+On a `direct` route, a name is also checked by the addresses it resolves to. A name sent to an
+upstream proxy is not resolved here, so that proxy must do its own filtering. Your upstream
+proxies themselves may have private addresses.
+
+> **Warning:** `--block-private` counts as `--block`, so `--allow` next to it is **not an
+> allowlist**: every public destination is allowed. The server logs a `NOTICE` about this.
+
+The server also refuses `direct` requests to its own listeners, which would otherwise loop.
+
+### Blocklist files
+
+Each `--block-list` file is a downloaded list of host names to refuse, for
 example against ads, trackers, and malware. For one or a few domains, a `--block` rule is still
 the simplest way.
 
@@ -89,8 +108,14 @@ the simplest way.
   IP and CIDR rules do not.
 - **Updates:** the server never downloads a list; replace the file yourself, for example with a
   scheduled job. It checks the files every 60 seconds, and at once on `SIGHUP` with `--config`.
-- **Problems:** a missing or broken file is logged and never stops the server. A list that was
-  already loaded keeps its last good entries.
+- **Problems at startup:** a file that is missing, unreadable, larger than 128 MiB, or without
+  usable entries stops the start, because its list would block nothing.
+- **Problems later:** a file that goes missing or breaks while the server runs is logged, and its
+  list keeps the last good entries.
+- **Files that arrive later:** if a scheduled job delivers the files after the start, set
+  `--allow-missing-block-list`. The server then starts (or reloads), logs the problem, and loads
+  the file within 60 seconds of its arrival. Until a reload or restart finds every file usable,
+  `--allow` without `--block` stays an allowlist.
 - **Paths** are used as written, so a relative path starts at the server's working directory.
 
 > **Warning:** `--allow` without `--block` is an allowlist: every other destination is refused.
@@ -102,6 +127,34 @@ Blocklists cover only clients that use the proxy. A client that resolves names i
 IP address is not covered (with SOCKS, use `socks5h://`). They block whole hosts, so ads served
 from a site's own domain still appear. The [blocklists guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md)
 of the RustyConduit series has more on choosing and updating lists.
+
+### Inbound authentication
+
+Off by default. Set a username and a password, and every client must present them:
+
+```sh
+printf '%s\n' 'a long random password' > proxy.pass && chmod 600 proxy.pass
+rusty-conduit-switch --config config.toml --auth-user alice --auth-password-file proxy.pass
+curl -x http://127.0.0.1:3128 --proxy-user alice https://example.com/
+```
+
+- **HTTP and HTTPS** clients use `Proxy-Authorization: Basic`. Anything else gets `407`. The header is not passed on.
+- **SOCKS5** clients use username/password authentication.
+- **SOCKS4 and SOCKS4a** clients are refused, because the protocol has no password.
+- **Password source:** use only one of `--auth-password`, `--auth-password-file`, `auth.password_env`, and the TOML equivalents. A password given by flag or environment variable replaces every password key of the TOML file. A username without a password, or the reverse, is a fatal error.
+- **Limits:** one user; username and password of at most 255 bytes, and no `:` in the username.
+- **Hot-reload:** changes to `[auth]` wait for a restart; a reload keeps the running credentials.
+
+> **Warning:** The password crosses the client connection in clear text, as both protocols define it. Use it on loopback or a trusted network, not across the internet.
+
+### Protecting secrets
+
+Prefer files that only their owner can read (`chmod 600`). At startup and in `validate`, a `WARN:` line reports:
+
+- a password or passphrase in clear text on the command line or in the TOML file (`auth.password`, `mitm.ca_passphrase`, a profile's `password`);
+- on Linux and macOS, a secret file that other users can access: `auth.password_file`, `mitm.ca_passphrase_file`, `mitm.ca_key`, `mitm.ca_p12`, a profile's `password_file`, and the `--config` file if it holds a secret itself.
+
+These are warnings only. A hot-reload logs them again when they are new. `validate --settings-only` does not look at the files.
 
 **Passphrases.** `--mitm-ca-passphrase` on the command line can show up in process listings
 and shell history, and the server prints a `NOTICE` when you use it. Prefer
@@ -133,7 +186,7 @@ tells them apart by the first byte of each connection.
 to drain.
 
 **Exit codes.** `0` on a clean shutdown or a successful subcommand, `1` on a fatal startup
-error (invalid configuration, unreadable CA or `--error-page` file, port already in use) or a failed subcommand, and
+error (invalid configuration, unusable `--block-list` file, unreadable CA, password, or `--error-page` file, port already in use) or a failed subcommand, and
 `2` for a command-line usage error.
 
 **Version.** `--version` prints the release tag without its leading `v`, pre-release suffix
@@ -163,8 +216,8 @@ It also checks the files and variables the config names, as startup would: it re
 upstream password (a `password_env` variable must be set and a `password_file` readable), loads
 the MITM CA (files, passphrase, validity, and that the key matches the certificate), checks
 that each log file can be opened, without creating it, checks that every blocklist file can be
-read and has usable entries (at startup, a bad one is only logged), and reads the `--error-page`
-template (the error names the path). It prints the open-file `NOTICE` startup
+read and has usable entries (with `--allow-missing-block-list`, a bad one is only a `WARN:` line),
+and reads the inbound password and the `--error-page` template (the error names the path). It prints the open-file `NOTICE` startup
 would log, too.
 
 `--settings-only` skips those checks, for checking a config away from the host it runs on, for
@@ -197,7 +250,8 @@ target=10.1.2.3:443 inbound=http table=[routing] rule=rfc1918-to-corp profile=co
   on, an HTTP-inbound target matching `--mitm-bypass-host` gets a `note:` line instead.
 - No DNS lookup happens unless a rule opts in with `resolve_dns = true`.
 - A target rejected by the global filter or a blocklist prints `status=denied_by_filter`; for a
-  blocklist, the reason names the list. An unusable blocklist file prints a `warning:` on stderr.
+  blocklist, the reason names the list. An unusable blocklist file prints a `warning:` on stderr,
+  although the server itself would refuse to start.
 
 ### `import-airswitch`
 
@@ -233,8 +287,17 @@ tcp_keepalive_retries = 5
 
 # allow = ["*.example.com", "10.0.0.0/8"]   # allowlist, or exceptions with block or block_lists
 block = ["*.ads.example"]
+# Block private, loopback, link-local, and CGNAT networks too:
+# block_private = true
 # Blocklist files; allow then holds only exceptions, never an allowlist:
 # block_lists = ["/etc/rusty-conduit-switch/lists/pro.txt"]
+# Start even when one of them is missing (default: refuse to start):
+# allow_missing_block_list = true
+
+# Require a username and password from every client (default: off):
+# [auth]
+# username = "alice"
+# password_file = "/etc/rusty-conduit-switch/proxy.pass"   # or password_env = "PROXY_PASSWORD"
 
 [mitm]                                     # MITM is on only when a CA is configured
 # ca_cert = "/etc/rusty-conduit-switch/ca.pem"
@@ -480,11 +543,12 @@ started with, and fully validates the result (including self-loops) before anyth
   stays active. A bad save never stops the server.
 
 **Reloaded live:** `[profiles.*]`, `[routing]` (rules, defaults, split tables,
-`resolve_dns`), `allow`, `block`, `block_lists`, `connect_timeout`, `tcp_keepalive`,
+`resolve_dns`), `allow`, `block`, `block_private`, `block_lists`, `allow_missing_block_list`,
+`connect_timeout`, `tcp_keepalive`,
 `tcp_keepalive_interval`, and `tcp_keepalive_retries`. A reload also re-reads blocklist files that
 changed; without one, they are checked every 60 seconds.
 
-**Need a restart:** `bind`, `http_port`, `socks_port`, `max_connections`, `watch_config`,
+**Need a restart:** `bind`, `http_port`, `socks_port`, `auth.*`, `max_connections`, `watch_config`,
 `watch_debounce`, `mitm.*` (including `mitm.insecure`, `mitm.insecure_hosts`, and
 `mitm.bypass_hosts`), `socks_block_web`,
 `error_page`, and `logging.*`. If one of these changes, the reload still applies
@@ -669,9 +733,10 @@ settings are reloaded live.
 SOCKS4a, and SOCKS5 `CONNECT` (IPv4, IPv6, and domain names). TCP only; there is no SOCKS
 `BIND` or `UDP ASSOCIATE`.
 
-**No inbound authentication in v1.** Anyone who can reach the listener can use it. Keep
-`--bind` on loopback (the default) or restrict access with a firewall. The server prints a
-`SECURITY NOTICE` at startup when it binds to a non-loopback address.
+**Inbound authentication is off by default**, so anyone who can reach the listener can use it. Keep
+`--bind` on loopback (the default), restrict access with a firewall, or require a password
+([Inbound authentication](#inbound-authentication)). The server prints a `SECURITY NOTICE` at
+startup when it binds to a non-loopback address.
 
 HTTPS MITM applies only to `CONNECT` tunnels on the HTTP port. TLS carried over SOCKS is
 relayed without interception; use `--socks-block-web` to stop web traffic from bypassing MITM

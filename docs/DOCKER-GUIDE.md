@@ -48,8 +48,9 @@ docker run -d --name rusty-conduit-switch --restart unless-stopped \
 
 - **Publish on `127.0.0.1`.** Inside the container the proxy listens on `0.0.0.0`, so the
   `SECURITY NOTICE` at startup is expected. What decides who can reach it is the host side of
-  `-p`: `-p 3128:3128` without an address exposes the proxy to your network, and there is **no
-  inbound authentication**.
+  `-p`: `-p 3128:3128` without an address exposes the proxy to your network, and **inbound
+  authentication is off by default** ([Inbound
+  authentication](USER-GUIDE-ADVANCED.md#inbound-authentication)).
 - **Flags and environment variables** work as usual: put flags after the image name, or pass
   `-e RUSTY_CONDUIT_SWITCH_*` variables.
 - **Memory:** the image sets `MALLOC_ARENA_MAX=2`, which keeps memory low on hosts with many
@@ -151,6 +152,9 @@ seconds, or at once on `SIGHUP`. It never downloads lists itself; the [blocklist
 guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md)
 shows how to schedule the update.
 
+The proxy refuses to start while a list file is missing. If a scheduled job or another container
+downloads the lists after the proxy starts, set `allow_missing_block_list = true`.
+
 ---
 
 ## 5. Reaching upstream proxies from a container
@@ -247,7 +251,8 @@ connection to the listener. The check passes while the HTTP listener accepts con
 **Hardening.** The proxy writes nothing except the log files you configure, and needs no Linux
 capabilities. `--read-only --cap-drop ALL --security-opt no-new-privileges:true` were tested
 with every example in this guide. Keep the published ports on `127.0.0.1`, or behind a
-firewall, until inbound authentication exists.
+firewall. If other machines need the proxy, also require a password: mount it as a file and set
+`--auth-user` and `--auth-password-file`.
 
 ---
 
@@ -392,6 +397,7 @@ Edit `conf/config.toml` on the host and save: the change applies without a resta
 | A profile pointing at `127.0.0.1` fails | Inside the container, `127.0.0.1` is the container itself | Use `host.docker.internal` or the upstream's real address ([section 5](#5-reaching-upstream-proxies-from-a-container)) |
 | `FATAL MITM setup failed: failed to read MITM CA file ...: Permission denied` | The key file is not readable by the container's UID | Run as your own UID, or `sudo chown 10001` the key ([File ownership](#file-ownership-on-linux-hosts)) |
 | `Permission denied` opening a log file at startup | The container's UID cannot create files in the log directory | Use a named volume, or a host directory the container's UID can write ([File ownership](#file-ownership-on-linux-hosts)) |
-| Clients on other machines cannot connect | The ports are published on `127.0.0.1` | Publish on a LAN address or `0.0.0.0` only behind a firewall: there is no inbound authentication |
+| Clients on other machines cannot connect | The ports are published on `127.0.0.1` | Publish on a LAN address or `0.0.0.0` only behind a firewall and with `--auth-user` set |
+| `FATAL config invalid: blocklist ...: cannot read ...` at startup | A `--block-list` file is not in the mounted directory yet | Download the list before the start, or add `--allow-missing-block-list` |
 | `SECURITY NOTICE: binding to non-loopback address 0.0.0.0` at startup | Expected: the proxy listens on all interfaces inside the container | Control exposure with the host side of `-p` |
 | Memory is much higher than the sizing guide says | `MALLOC_ARENA_MAX` was overridden or unset, so glibc allocates a memory arena per worker thread | Keep the image default, `MALLOC_ARENA_MAX=2` ([section 8](#8-resource-limits-health-checks-and-hardening)) |

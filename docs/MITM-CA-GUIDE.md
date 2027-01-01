@@ -42,7 +42,7 @@ This guide covers:
   messengers). They refuse intercepted connections. MITM cannot yet be skipped for
   specific domains; for those clients, use an instance without MITM, or SOCKS (unless you enable
   `--socks-block-web`).
-- **There is no proxy authentication yet.** Keep `--bind` on loopback (the default), or restrict
+- **Proxy authentication is off by default.** Keep `--bind` on loopback (the default), or restrict
   access with a firewall.
 
 ---

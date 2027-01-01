@@ -10,8 +10,8 @@
 
 > [!IMPORTANT]
 > **For development, testing, labs, and homelabs.** These tools are well tested and built
-> with care, but nothing here is promised to be production-ready, and the proxies have **no
-> inbound authentication**. Keep them on loopback or a private network you control.
+> with care, but nothing here is promised to be production-ready, and **inbound authentication is
+> off by default**. Keep them on loopback or a private network you control.
 
 ---
 
@@ -26,6 +26,7 @@
 - **Zero-drop atomic hot reload:** Reload profiles, rules, and filters on `SIGHUP` or `--watch-config` without dropping active tunnels. Invalid edits are logged and rejected safely.
 - **AirSwitch / ZeroOmega import:** Convert browser-extension `.bak` backups straight into ready-to-validate TOML with `import-airswitch`, and dry-run any host with `test-route`.
 - **Live blocklists & no local DNS leaks:** Load domain, hosts, or AdGuard DNS blocklists (`--block-list`) with 60-second live refresh, and pass hostnames unresolved to upstreams by default.
+- **Access control:** Require one username and password from HTTP and SOCKS5 clients (`--auth-user`, `--auth-password-file`), and block private and loopback destinations with `--block-private`.
 - **Opt-in pure-Rust HTTPS MITM & low footprint:** ~8 MB RAM idle and ~27 KB per open tunnel on Linux (see [sizing](docs/PERFORMANCE-AND-SIZING.md)), with `rustls` + `ring` (zero OpenSSL), per-rule `bypass_mitm`, structured access logs, and custom error pages.
 
 ## Try it in 60 seconds

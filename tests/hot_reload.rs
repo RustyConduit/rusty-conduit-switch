@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use rusty_conduit_switch::config::{CliInput, Config, Inbound};
 use rusty_conduit_switch::load_block_lists;
 use rusty_conduit_switch::logging::{AccessLogConfig, AccessLogger, LogFormat, LogLevel, Logger};
+use rusty_conduit_switch::net::SelfLoopGuard;
 use rusty_conduit_switch::reload::{ReloadTrigger, Reloader, RuntimeConfig, SharedRuntime};
 use rusty_conduit_switch::router::RouteRequest;
 use rusty_conduit_switch::server::{EngineHandlers, ListenPlan, Server, ShutdownReport};
@@ -168,7 +169,11 @@ impl Proxy {
         .unwrap();
         let block_lists = load_block_lists(&cfg, &logger).unwrap();
         let input = cfg.routing_input_with(block_lists.as_deref());
-        let runtime = RuntimeConfig::from_input(&input, DialerOptions::default())
+        // As in `run`: one guard for the first snapshot and every reloaded one.
+        let guard = Arc::new(SelfLoopGuard::new());
+        let mut opts = DialerOptions::default();
+        opts.self_loop_guard = Some(Arc::clone(&guard));
+        let runtime = RuntimeConfig::from_input(&input, opts.clone())
             .unwrap()
             .shared();
         let handlers =
@@ -181,12 +186,13 @@ impl Proxy {
         .await
         .unwrap()
         .with_runtime(Arc::clone(&runtime));
+        server.register_self_loop_guard(&guard);
         let reloader = Arc::new(Reloader::new(
             Arc::clone(&runtime),
             cli,
             cfg.clone(),
             block_lists,
-            DialerOptions::default(),
+            opts,
             logger,
         ));
         Self {
@@ -740,4 +746,22 @@ async fn sighup_rereads_a_replaced_block_list_file() {
         .unwrap()
         .unwrap();
     let _ = std::fs::remove_dir_all(&lists);
+}
+
+#[tokio::test]
+async fn an_ephemeral_listener_stays_protected_from_self_loops_across_reloads() {
+    let echo = echo_server().await;
+    let proxy = Proxy::start("self-loop", "").await;
+    for generation in 0..3 {
+        assert_eq!(proxy.generation(), generation);
+        let (_s, status) = http_connect(proxy.addr, &proxy.addr.to_string()).await;
+        assert_eq!(status, 403, "generation {generation}");
+        let (_s, reply) = socks5_connect(proxy.addr, proxy.addr).await;
+        assert_eq!(reply, 2, "generation {generation}");
+        let (_s, status) = http_connect(proxy.addr, &echo.to_string()).await;
+        assert_eq!(status, 200, "generation {generation}");
+        proxy.write(&format!("connect_timeout = \"{}s\"\n", generation + 5));
+        proxy.reloader.reload_once(ReloadTrigger::Manual).unwrap();
+    }
+    proxy.stop().await;
 }

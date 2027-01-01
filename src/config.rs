@@ -30,7 +30,7 @@ use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcom
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::filter::{FilterRule, HostFilter};
+use crate::filter::{private_network_rules, FilterRule, HostFilter};
 use crate::http::ErrorPageTemplate;
 use crate::logging::{LogFormat, LogLevel};
 use crate::net::KeepaliveSettings;
@@ -38,7 +38,11 @@ use crate::router::Router;
 use rusty_conduit_engine::blocklist::{BlocklistError, BlocklistPolicy, MAX_LISTS};
 use rusty_conduit_engine::cli_support::blocklists::BlocklistFiles;
 use rusty_conduit_engine::cli_support::file::{
-    merge_logging, merge_mitm, FileValueError, LoggingCliValues, MitmCliValues,
+    merge_auth, merge_logging, merge_mitm, AuthCliValues, AuthConfigError, AuthSettings,
+    FileValueError, LoggingCliValues, MitmCliValues,
+};
+use rusty_conduit_engine::cli_support::secrets::{
+    check_secret_file_permissions, inline_secret_warning,
 };
 use rusty_conduit_engine::mitm::{MitmOptions, PassphraseError, UpstreamTlsVerification};
 use rusty_conduit_engine::server::ServerOptions;
@@ -117,6 +121,8 @@ pub enum ConfigError {
     InvalidMitmBypassHost { rule: String, message: String },
     #[error("--block-list: {0}")]
     BlockLists(BlocklistError),
+    #[error(transparent)]
+    Auth(#[from] AuthConfigError),
     #[error("--connect-timeout must be greater than 0")]
     ZeroConnectTimeout,
     #[error("invalid profile `{profile}`: {message}")]
@@ -273,6 +279,9 @@ pub struct CliArgs {
     #[command(flatten)]
     pub listen: SharedListenFlags,
 
+    #[command(flatten)]
+    pub auth: SharedAuthFlags,
+
     /// Upstream TCP + proxy handshake timeout per attempt [default: 10s]
     #[arg(
         long,
@@ -284,6 +293,16 @@ pub struct CliArgs {
 
     #[command(flatten)]
     pub connection: SharedConnectionFlags,
+
+    /// Start even when a --block-list file is missing or unusable; it blocks nothing until it can
+    /// be read. Until every file has loaded, --allow stays an allowlist
+    #[arg(
+        long,
+        env = "RUSTY_CONDUIT_SWITCH_ALLOW_MISSING_BLOCK_LIST",
+        action = ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub allow_missing_block_list: bool,
 
     /// Deprecated alias for --tcp-keepalive
     #[arg(
@@ -312,6 +331,8 @@ pub struct CliInput {
     pub args: CliArgs,
     /// `--mitm-ca-passphrase` came from an actual command-line argument (not the env var).
     pub passphrase_from_cli: bool,
+    /// `--auth-password` came from an actual command-line argument (not the env var).
+    pub auth_password_from_cli: bool,
     /// `--socks-block-web` was explicitly provided (CLI or env).
     pub socks_block_web_explicit: bool,
     /// Resolved CLI/env value for `--socks-block-web` when `socks_block_web_explicit` is true.
@@ -382,6 +403,8 @@ impl CliInput {
         Ok(Self {
             passphrase_from_cli: matches.value_source("mitm_ca_passphrase")
                 == Some(ValueSource::CommandLine),
+            auth_password_from_cli: matches.value_source("auth_password")
+                == Some(ValueSource::CommandLine),
             socks_block_web_explicit,
             socks_block_web_value,
             watch_config_explicit: explicit("watch_config"),
@@ -442,8 +465,10 @@ pub struct FileFilterConfig {
     pub block: Option<Vec<String>>,
 }
 
-/// `[mitm]` and `[logging]` tables, shared with the other CLIs.
-pub use rusty_conduit_engine::cli_support::file::{FileLoggingConfig, FileMitmConfig};
+/// `[auth]`, `[mitm]`, and `[logging]` tables, shared with the other CLIs.
+pub use rusty_conduit_engine::cli_support::file::{
+    FileAuthConfig, FileLoggingConfig, FileMitmConfig,
+};
 
 /// Top-level TOML configuration file layout.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -467,6 +492,12 @@ pub struct FileConfig {
     pub block: Option<Vec<String>>,
     /// Blocklist files, used exactly as written.
     pub block_lists: Option<Vec<PathBuf>>,
+    /// Start even when a file of `block_lists` cannot be used.
+    pub allow_missing_block_list: Option<bool>,
+    /// Block private, loopback, link-local, and CGNAT networks, like `block` rules.
+    pub block_private: Option<bool>,
+    /// Credentials that clients must present.
+    pub auth: Option<FileAuthConfig>,
     #[serde(default)]
     pub filter: FileFilterConfig,
     #[serde(default)]
@@ -561,6 +592,25 @@ impl FileConfig {
         let bytes = read_bounded(path, MAX_CONFIG_FILE_SIZE).map_err(read_error)?;
         Self::from_toml_str(utf8(&bytes).map_err(read_error)?, path)
     }
+
+    /// Names of the settings that hold a secret in clear text in this file.
+    fn inline_secrets(&self) -> Vec<String> {
+        let auth_password = self.auth.as_ref().and_then(|a| a.password.as_ref());
+        let mut out = Vec::new();
+        if auth_password.is_some() {
+            out.push("auth.password".to_string());
+        }
+        if self.mitm.ca_passphrase.is_some() {
+            out.push("mitm.ca_passphrase".to_string());
+        }
+        let profiles = self.profiles.iter();
+        out.extend(
+            profiles
+                .filter(|(_, p)| p.password.is_some())
+                .map(|(name, _)| format!("profiles.{name}.password")),
+        );
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -576,6 +626,8 @@ pub struct Config {
     pub bind: IpAddr,
     pub http_port: u16,
     pub socks_port: u16,
+    /// Credentials that clients must present (off by default). `Debug` redacts the password.
+    pub auth: AuthSettings,
     pub connect_timeout: Duration,
     /// Maximum concurrent client connections (`0` = unlimited).
     pub max_connections: usize,
@@ -589,6 +641,10 @@ pub struct Config {
     pub block: Vec<FilterRule>,
     /// Blocklist files (`allow` rules are exceptions to them, never an allowlist).
     pub block_lists: Vec<PathBuf>,
+    /// Start even when a file of `block_lists` cannot be used.
+    pub allow_missing_block_list: bool,
+    /// Block [`crate::filter::private_network_rules`] as well, as if they were in `block`.
+    pub block_private: bool,
     pub mitm_ca_cert: Option<PathBuf>,
     pub mitm_ca_key: Option<PathBuf>,
     pub mitm_ca_p12: Option<PathBuf>,
@@ -618,6 +674,10 @@ pub struct Config {
     pub routing: RoutingConfig,
     /// The passphrase was supplied as a CLI argument (triggers an `INFO` notice).
     pub passphrase_from_cli: bool,
+    /// The inbound password was supplied as a CLI argument (triggers a warning).
+    pub auth_password_from_cli: bool,
+    /// Settings that hold a secret in clear text in the config file (names only).
+    pub file_secrets: Vec<String>,
     /// Deprecation notices triggered by legacy flags or env vars.
     pub deprecations: Vec<String>,
 }
@@ -631,6 +691,7 @@ impl fmt::Debug for Config {
             .field("bind", &self.bind)
             .field("http_port", &self.http_port)
             .field("socks_port", &self.socks_port)
+            .field("auth", &self.auth)
             .field("connect_timeout", &self.connect_timeout)
             .field("max_connections", &self.max_connections)
             .field("tcp_keepalive_idle", &self.tcp_keepalive_idle)
@@ -639,6 +700,8 @@ impl fmt::Debug for Config {
             .field("allow", &self.allow)
             .field("block", &self.block)
             .field("block_lists", &self.block_lists)
+            .field("allow_missing_block_list", &self.allow_missing_block_list)
+            .field("block_private", &self.block_private)
             .field("mitm_ca_cert", &self.mitm_ca_cert)
             .field("mitm_ca_key", &self.mitm_ca_key)
             .field("mitm_ca_p12", &self.mitm_ca_p12)
@@ -661,6 +724,8 @@ impl fmt::Debug for Config {
             .field("profiles", &self.profiles)
             .field("routing", &self.routing)
             .field("passphrase_from_cli", &self.passphrase_from_cli)
+            .field("auth_password_from_cli", &self.auth_password_from_cli)
+            .field("file_secrets", &self.file_secrets)
             .field("deprecations", &self.deprecations)
             .finish()
     }
@@ -675,6 +740,7 @@ impl Default for Config {
             bind: DEFAULT_BIND,
             http_port: DEFAULT_HTTP_PORT,
             socks_port: DEFAULT_SOCKS_PORT,
+            auth: AuthSettings::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive_idle: KeepaliveSettings::DEFAULT.idle,
@@ -683,6 +749,8 @@ impl Default for Config {
             allow: Vec::new(),
             block: Vec::new(),
             block_lists: Vec::new(),
+            allow_missing_block_list: false,
+            block_private: false,
             mitm_ca_cert: None,
             mitm_ca_key: None,
             mitm_ca_p12: None,
@@ -702,6 +770,8 @@ impl Default for Config {
             profiles: BTreeMap::new(),
             routing: RoutingConfig::default(),
             passphrase_from_cli: false,
+            auth_password_from_cli: false,
+            file_secrets: Vec::new(),
             deprecations: Vec::new(),
         }
     }
@@ -723,6 +793,7 @@ impl Config {
         let file = file.unwrap_or_default();
         let d = Config::default();
         let a = cli.args;
+        let file_secrets = file.inline_secrets();
 
         // File errors are reported in the former order: `mitm.cert_ttl`, the keepalive keys,
         // `connect_timeout`, `watch_debounce`, then `logging.level` / `logging.format`.
@@ -829,6 +900,11 @@ impl Config {
             );
         }
         deprecations.extend(mitm.notices);
+        let mut auth_cli_values = AuthCliValues::default();
+        auth_cli_values.username = a.auth.auth_user;
+        auth_cli_values.password = a.auth.auth_password;
+        auth_cli_values.password_file = a.auth.auth_password_file;
+        let auth = merge_auth(auth_cli_values, file.auth)?;
 
         Ok(Config {
             config_path: a.config_flag.config,
@@ -844,6 +920,7 @@ impl Config {
                 .socks_port
                 .or(file.socks_port)
                 .unwrap_or(d.socks_port),
+            auth,
             connect_timeout: a
                 .connect_timeout
                 .or(file_connect)
@@ -871,6 +948,9 @@ impl Config {
             allow,
             block,
             block_lists,
+            allow_missing_block_list: a.allow_missing_block_list
+                || file.allow_missing_block_list.unwrap_or(false),
+            block_private: a.connection.block_private || file.block_private.unwrap_or(false),
             mitm_ca_cert: mitm.ca_cert,
             mitm_ca_key: mitm.ca_key,
             mitm_ca_p12: mitm.ca_p12,
@@ -890,6 +970,8 @@ impl Config {
             profiles: file.profiles,
             routing: file.routing,
             passphrase_from_cli: cli.passphrase_from_cli,
+            auth_password_from_cli: cli.auth_password_from_cli,
+            file_secrets,
             deprecations,
         })
     }
@@ -963,12 +1045,16 @@ impl Config {
         }
     }
 
-    /// [`Self::routing_input`] plus the loaded blocklists, with the `allow` rules as exceptions.
+    /// [`Self::routing_input`] plus the loaded blocklists, with the `allow` rules as exceptions,
+    /// and the filter that fits what was loaded ([`Self::host_filter_with`]).
     pub fn routing_input_with(&self, block_lists: Option<&BlocklistFiles>) -> RoutingInput {
         let mut routing_input = self.routing_input();
-        routing_input.blocklists = block_lists.map(|files| {
-            BlocklistPolicy::all(Arc::clone(files.lists())).with_exceptions(self.allow.clone())
-        });
+        if let Some(files) = block_lists {
+            routing_input.filter = self.host_filter_with(files);
+            routing_input.blocklists = Some(
+                BlocklistPolicy::all(Arc::clone(files.lists())).with_exceptions(self.allow.clone()),
+            );
+        }
         routing_input
     }
 
@@ -1207,13 +1293,31 @@ impl Config {
     }
 
     /// The configured global destination filter, or `None` when unfiltered. With blocklist
-    /// files, `allow` rules only hold exceptions and never form an allowlist.
+    /// files, `allow` rules only hold exceptions and never form an allowlist. `block_private`
+    /// counts as `block` rules.
+    ///
+    /// It takes the blocklist files as loaded; see [`Self::host_filter_with`].
     pub fn host_filter(&self) -> Option<HostFilter> {
-        let (allow, block) = (self.allow.clone(), self.block.clone());
-        if self.block_lists.is_empty() {
-            HostFilter::from_lists(allow, block)
-        } else {
+        self.build_filter(!self.block_lists.is_empty())
+    }
+
+    /// [`Self::host_filter`] next to the blocklist files as they were loaded. While
+    /// `allow_missing_block_list` lets a file be missing, `allow` stays an allowlist: exceptions
+    /// to lists that block nothing would allow every destination.
+    pub fn host_filter_with(&self, files: &BlocklistFiles) -> Option<HostFilter> {
+        self.build_filter(!self.allow_missing_block_list || files.all_loaded())
+    }
+
+    fn build_filter(&self, with_blocklists: bool) -> Option<HostFilter> {
+        let allow = self.allow.clone();
+        let mut block = self.block.clone();
+        if self.block_private {
+            block.extend(private_network_rules());
+        }
+        if with_blocklists {
             HostFilter::from_lists_with_blocklists(allow, block)
+        } else {
+            HostFilter::from_lists(allow, block)
         }
     }
 
@@ -1248,11 +1352,21 @@ impl Config {
     pub fn notices(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.is_non_loopback_bind() {
-            out.push(format!(
-                "SECURITY NOTICE: binding to non-loopback address {}; rusty-conduit-switch has \
-                 NO inbound authentication, so anyone who can reach this address can use the proxy",
-                self.bind
-            ));
+            out.push(if self.auth.enabled() {
+                format!(
+                    "SECURITY NOTICE: binding to non-loopback address {}; clients send the proxy \
+                     password in clear text, so use it only on a trusted network",
+                    self.bind
+                )
+            } else {
+                format!(
+                    "SECURITY NOTICE: binding to non-loopback address {}; rusty-conduit-switch is \
+                     running with NO inbound authentication, so anyone who can reach this address \
+                     can use the proxy; set --auth-user and --auth-password-file to require a \
+                     password",
+                    self.bind
+                )
+            });
         }
         if self.passphrase_from_cli {
             out.push(
@@ -1268,14 +1382,70 @@ impl Config {
                     .to_string(),
             );
         }
-        if !self.block_lists.is_empty() && !self.allow.is_empty() && self.block.is_empty() {
-            out.push(
-                "NOTICE: with --block-list, --allow rules are exceptions to the blocklists, not \
-                 an allowlist: every other destination is allowed"
-                    .to_string(),
-            );
+        if !self.allow.is_empty() && self.block.is_empty() {
+            if self.block_private {
+                out.push(
+                    "NOTICE: with --block-private, --allow rules are exceptions to the blocked \
+                     networks, not an allowlist: every other destination is allowed"
+                        .to_string(),
+                );
+            } else if !self.block_lists.is_empty() {
+                let mut notice = "NOTICE: with --block-list, --allow rules are exceptions to the \
+                                  blocklists, not an allowlist: every other destination is allowed"
+                    .to_string();
+                if self.allow_missing_block_list {
+                    notice.push_str(
+                        ". If a file cannot be used, they stay an allowlist until a reload or \
+                         restart finds every file",
+                    );
+                }
+                out.push(notice);
+            }
         }
         out.extend(self.deprecations.iter().cloned());
+        out
+    }
+
+    /// Warnings about secrets in clear text on the command line or in the config file.
+    pub fn inline_secret_warnings(&self) -> Vec<String> {
+        const CLI: &str = "the command line";
+        let mut out = Vec::new();
+        if self.auth_password_from_cli {
+            out.push(inline_secret_warning(CLI, "auth.password"));
+        }
+        if self.passphrase_from_cli {
+            out.push(inline_secret_warning(CLI, "mitm.ca_passphrase"));
+        }
+        for key in &self.file_secrets {
+            out.push(inline_secret_warning("the config file", key));
+        }
+        out.iter().map(|w| format!("WARN: {w}")).collect()
+    }
+
+    /// Warnings about files with secrets that other users can access (Unix). Looks at the files.
+    /// The config file counts only when it holds a secret itself.
+    pub fn secret_file_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut check = |path: Option<&PathBuf>, label: &str| {
+            let warning = path.and_then(|path| check_secret_file_permissions(path, label));
+            out.extend(warning.map(|w| format!("WARN: {w}")));
+        };
+        if !self.file_secrets.is_empty() {
+            check(self.config_path.as_ref(), "--config");
+        }
+        check(self.auth.password_file.as_ref(), "auth.password_file");
+        check(
+            self.mitm_ca_passphrase_file.as_ref(),
+            "mitm.ca_passphrase_file",
+        );
+        check(self.mitm_ca_key.as_ref(), "mitm.ca_key");
+        check(self.mitm_ca_p12.as_ref(), "mitm.ca_p12");
+        for (name, profile) in &self.profiles {
+            check(
+                profile.password_file.as_ref(),
+                &format!("profiles.{name}.password_file"),
+            );
+        }
         out
     }
 
@@ -1330,7 +1500,7 @@ impl Config {
             n => format!(" blocklists={n}"),
         };
         format!(
-            "bind={} http_port={} socks_port={} multiplexed={} max_connections={} \
+            "bind={} http_port={} socks_port={} multiplexed={} auth={} max_connections={} \
              connect_timeout={} tcp_keepalive={keepalive} mitm={mitm} mitm_cert_ttl={} \
              mitm_cert_cache_max_entries={} mitm_upstream_tls={upstream_tls} mitm_bypass_hosts={} socks_block_web={} error_page={} log_level={} \
              log_format={} \
@@ -1339,6 +1509,7 @@ impl Config {
             port(self.http_port),
             port(self.socks_port),
             self.is_multiplexed(),
+            if self.auth.enabled() { "on" } else { "off" },
             cap(self.max_connections),
             humantime::format_duration(self.connect_timeout),
             humantime::format_duration(self.mitm_cert_ttl),
@@ -3032,5 +3203,266 @@ target = "direct"
             ..Config::default()
         };
         assert!(off.resolved_mitm_options().is_ok());
+    }
+
+    // ---- Inbound authentication, --block-private, and secrets ----
+
+    #[test]
+    fn auth_precedence_cli_over_env_over_toml() {
+        let path = temp_file("[auth]\nusername = \"file\"\npassword_file = \"/file/pw\"\n");
+        let config = ["--config", path.to_str().unwrap()];
+        let env = EnvGuard::new(&[]);
+        assert!(!load(&[]).unwrap().auth.enabled());
+        let auth = load(&config).unwrap().auth;
+        assert_eq!(auth.username.as_deref(), Some("file"));
+        assert_eq!(auth.password_file, Some("/file/pw".into()));
+        drop(env);
+
+        let _env = EnvGuard::new(&[
+            ("RUSTY_CONDUIT_SWITCH_AUTH_USER", "env"),
+            ("RUSTY_CONDUIT_SWITCH_AUTH_PASSWORD", CANARY),
+        ]);
+        let cfg = load(&config).unwrap();
+        assert_eq!(cfg.auth.username.as_deref(), Some("env"));
+        assert!(cfg.auth.password.is_some() && cfg.auth.password_file.is_none());
+        assert!(cfg
+            .auth
+            .resolve()
+            .unwrap()
+            .unwrap()
+            .verify(b"env", CANARY.as_bytes()));
+        // A password in the environment is not reported.
+        assert!(cfg.inline_secret_warnings().is_empty());
+        let cfg = load(&["--auth-user", "cli"]).unwrap();
+        assert_eq!(cfg.auth.username.as_deref(), Some("cli"));
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn half_an_auth_configuration_is_fatal() {
+        let _env = EnvGuard::new(&[]);
+        for args in [
+            &["--auth-user", "alice"][..],
+            &["--auth-password", CANARY],
+            &["--auth-password-file", "/pw"],
+            &[
+                "--auth-user",
+                "a",
+                "--auth-password",
+                CANARY,
+                "--auth-password-file",
+                "/pw",
+            ],
+        ] {
+            let err = load(args).unwrap_err();
+            assert!(matches!(err, ConfigError::Auth(_)), "{err:?}");
+            assert!(!format!("{err:?} {err}").contains(CANARY));
+        }
+    }
+
+    #[test]
+    fn the_inbound_password_is_never_shown() {
+        let _env = EnvGuard::new(&[]);
+        let args = ["--auth-user", "alice", "--auth-password", CANARY];
+        let input = cli(&args);
+        assert!(!format!("{input:?}").contains(CANARY));
+        let cfg = load(&args).unwrap();
+        let shown = format!(
+            "{cfg:?} {} {:?} {:?}",
+            cfg.summary(),
+            cfg.notices(),
+            cfg.inline_secret_warnings()
+        );
+        assert!(!shown.contains(CANARY), "{shown}");
+        assert!(cfg.summary().contains(" auth=on "), "{}", cfg.summary());
+        assert!(load(&[]).unwrap().summary().contains(" auth=off "));
+
+        let text = format!("[auth]\nusername = \"a\"\npassword = \"{CANARY}\"\n");
+        let file = FileConfig::from_toml_str(&text, Path::new("x.toml")).unwrap();
+        assert!(!format!("{file:?}").contains(CANARY));
+    }
+
+    #[test]
+    fn non_loopback_notice_depends_on_authentication() {
+        let _env = EnvGuard::new(&[]);
+        let args = [
+            "--bind",
+            "0.0.0.0",
+            "--auth-user",
+            "a",
+            "--auth-password-file",
+            "/pw",
+        ];
+        let notices = load(&args).unwrap().notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("in clear text"), "{notices:?}");
+        assert!(
+            !notices[0].contains("NO inbound authentication"),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn block_private_adds_block_rules() {
+        let env = EnvGuard::new(&[]);
+        assert!(!load(&[]).unwrap().block_private);
+        let private = private_network_rules();
+        let cfg = load(&["--block-private"]).unwrap();
+        assert_eq!(cfg.host_filter(), Some(HostFilter::Block(private.clone())));
+        assert!(cfg.notices().is_empty());
+
+        let cfg = load(&["--block-private", "--block", "a.test"]).unwrap();
+        let block = [rules(&["a.test"]), private.clone()].concat();
+        assert_eq!(cfg.host_filter(), Some(HostFilter::Block(block)));
+
+        // `--allow` holds exceptions, as next to `--block`, and a notice says so.
+        for extra in [&[][..], &["--block-list", "/x.txt"]] {
+            let args = [&["--block-private", "--allow", "10.0.0.5"], extra].concat();
+            let cfg = load(&args).unwrap();
+            let expected = HostFilter::BlockExcept {
+                block: private.clone(),
+                allow: rules(&["10.0.0.5"]),
+            };
+            assert_eq!(cfg.host_filter(), Some(expected));
+            let notices = cfg.notices();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains("with --block-private, --allow rules are exceptions"));
+        }
+
+        let path = temp_file("block_private = true\n");
+        let config = ["--config", path.to_str().unwrap()];
+        assert!(load(&config).unwrap().block_private);
+        fs::write(&path, "block_private = false\n").unwrap();
+        assert!(!load(&config).unwrap().block_private);
+        assert!(
+            load(&[&config[..], &["--block-private"]].concat())
+                .unwrap()
+                .block_private
+        );
+        fs::remove_file(path).ok();
+        drop(env);
+
+        let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SWITCH_BLOCK_PRIVATE", "true")]);
+        assert!(load(&[]).unwrap().block_private);
+    }
+
+    #[test]
+    fn allow_missing_block_list_flag_env_and_toml() {
+        let env = EnvGuard::new(&[]);
+        assert!(!load(&[]).unwrap().allow_missing_block_list);
+        assert!(
+            load(&["--allow-missing-block-list"])
+                .unwrap()
+                .allow_missing_block_list
+        );
+        let path = temp_file("allow_missing_block_list = true\n");
+        let cfg = load(&["--config", path.to_str().unwrap()]).unwrap();
+        assert!(cfg.allow_missing_block_list);
+        fs::remove_file(path).ok();
+
+        let args = [
+            "--allow-missing-block-list",
+            "--block-list",
+            "/x",
+            "--allow",
+            "a.test",
+        ];
+        let notices = load(&args).unwrap().notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("they stay an allowlist until"),
+            "{notices:?}"
+        );
+        drop(env);
+
+        let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SWITCH_ALLOW_MISSING_BLOCK_LIST", "1")]);
+        assert!(load(&[]).unwrap().allow_missing_block_list);
+    }
+
+    #[test]
+    fn inline_secrets_are_reported_with_their_place() {
+        let _env = EnvGuard::new(&[]);
+        let cfg = load(&[
+            "--auth-user",
+            "a",
+            "--auth-password",
+            CANARY,
+            "--mitm-ca-passphrase",
+            CANARY,
+        ])
+        .unwrap();
+        let expect = |place: &str| {
+            ["auth.password", "mitm.ca_passphrase"]
+                .map(|key| format!("WARN: {}", inline_secret_warning(place, key)))
+        };
+        assert_eq!(cfg.inline_secret_warnings(), expect("the command line"));
+
+        let path = temp_file(&format!(
+            "[auth]\nusername = \"a\"\npassword = \"{CANARY}\"\n\
+             [mitm]\nca_passphrase = \"{CANARY}\"\n"
+        ));
+        let cfg = load(&["--config", path.to_str().unwrap()]).unwrap();
+        assert_eq!(cfg.inline_secret_warnings(), expect("the config file"));
+        fs::remove_file(path).ok();
+
+        let cfg = from_toml(&format!(
+            "[profiles.corp]\ntype = \"http\"\nhost = \"10.0.0.2\"\nport = 3128\n\
+             username = \"u\"\npassword = \"{CANARY}\"\n"
+        ))
+        .unwrap();
+        let expected = inline_secret_warning("the config file", "profiles.corp.password");
+        assert_eq!(cfg.inline_secret_warnings(), [format!("WARN: {expected}")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_open_to_others_are_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = || temp_file("http_port = 3128\n");
+        let paths = [file(), file(), file(), file(), file(), file()];
+        let [config, password, passphrase, key, p12, upstream] = paths.clone();
+        let chmod = |mode| {
+            for path in &paths {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let mut cfg = Config {
+            config_path: Some(config),
+            mitm_ca_passphrase_file: Some(passphrase),
+            mitm_ca_key: Some(key),
+            mitm_ca_p12: Some(p12),
+            file_secrets: vec!["auth.password".into()],
+            ..Config::default()
+        };
+        cfg.auth.password_file = Some(password);
+        let mut corp = ProfileConfig::of_kind(ProfileType::Http);
+        corp.password_file = Some(upstream);
+        cfg.profiles.insert("corp".into(), corp);
+        let labels = [
+            "--config",
+            "auth.password_file",
+            "mitm.ca_passphrase_file",
+            "mitm.ca_key",
+            "mitm.ca_p12",
+            "profiles.corp.password_file",
+        ];
+
+        chmod(0o640);
+        let warnings = cfg.secret_file_warnings();
+        assert_eq!(warnings.len(), labels.len(), "{warnings:?}");
+        for ((warning, label), path) in warnings.iter().zip(labels).zip(&paths) {
+            let start = format!("WARN: {label} {} is accessible", path.display());
+            assert!(warning.starts_with(&start), "{warning}");
+        }
+        // Without a secret in it, the config file may be open.
+        cfg.file_secrets.clear();
+        assert_eq!(cfg.secret_file_warnings(), warnings[1..]);
+
+        chmod(0o600);
+        cfg.file_secrets = vec!["auth.password".into()];
+        assert!(cfg.secret_file_warnings().is_empty());
+        for path in &paths {
+            fs::remove_file(path).ok();
+        }
     }
 }
