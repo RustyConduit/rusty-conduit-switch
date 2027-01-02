@@ -39,10 +39,7 @@ fn router(text: &str) -> Router {
 }
 
 /// Monday 12:00 local.
-const MON_NOON: FixedClock = FixedClock(LocalTime {
-    weekday: 0,
-    minute_of_day: 12 * 60,
-});
+const MON_NOON: FixedClock = FixedClock(LocalTime::new(0, 12, 0));
 
 /// A resolver that records every lookup (and must not be called unless opted in).
 struct SpyResolver {
@@ -80,10 +77,7 @@ fn rule_for(r: &Router, inbound: Inbound, host: &str, port: u16) -> String {
 }
 
 fn url_rule(r: &Router, host: &str, url: &str) -> String {
-    let req = RouteRequest {
-        url: Some(url),
-        ..RouteRequest::new(Inbound::Http, host, 80)
-    };
+    let req = RouteRequest::new(Inbound::Http, host, 80).with_url(Some(url));
     route_at(r, req, &MON_NOON).rule_label().to_string()
 }
 
@@ -406,10 +400,8 @@ target = "block"
         "bypass-like"
     );
     assert_eq!(rule_for(&r, Inbound::Http, "db.example", 5433), "<default>");
-    let https = RouteRequest {
-        scheme: Some("https"),
-        ..RouteRequest::new(Inbound::Http, "www.secure.example", 443)
-    };
+    let https =
+        RouteRequest::new(Inbound::Http, "www.secure.example", 443).with_scheme(Some("https"));
     assert_eq!(route_at(&r, https, &MON_NOON).rule_label(), "bypass-like");
     assert_eq!(
         rule_for(&r, Inbound::Http, "www.secure.example", 443),
@@ -644,11 +636,9 @@ target = ["per_scheme", "legacy_socks", "block", "direct"]
 "#
     ));
     let chain = |scheme: Option<&str>, url: Option<&str>| {
-        let req = RouteRequest {
-            scheme,
-            url,
-            ..RouteRequest::new(Inbound::Http, "www.example", 443)
-        };
+        let req = RouteRequest::new(Inbound::Http, "www.example", 443)
+            .with_scheme(scheme)
+            .with_url(url);
         route_at(&r, req, &MON_NOON).chain_label()
     };
     assert_eq!(

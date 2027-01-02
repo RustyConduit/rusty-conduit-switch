@@ -345,15 +345,15 @@ impl Reloader {
                         self.logger.info(notice);
                     }
                 }
-                // At ERROR, as at startup. MITM settings need a restart, so only profiles count.
+                // MITM settings need a restart, so only profiles count.
                 for warning in active.cfg.upstream_tls_warnings() {
                     if !known_tls.contains(&warning) {
-                        self.logger.error(warning);
+                        crate::log_line(&self.logger, &warning);
                     }
                 }
                 for warning in secret_warnings(&active.cfg) {
                     if !known_secrets.contains(&warning) {
-                        self.logger.info(warning);
+                        crate::log_line(&self.logger, &warning);
                     }
                 }
                 self.logger.info(format!(
@@ -604,13 +604,8 @@ mod tests {
 
     fn route_profile(r: &Reloader, host: &str) -> String {
         let state = r.shared().load_full();
-        let req = crate::router::RouteRequest {
-            inbound: crate::config::Inbound::Http,
-            host,
-            port: 80,
-            scheme: Some("http"),
-            url: None,
-        };
+        let req = crate::router::RouteRequest::new(crate::config::Inbound::Http, host, 80)
+            .with_scheme(Some("http"));
         state
             .router
             .route(&req)
@@ -1030,7 +1025,7 @@ mod tests {
 
     #[test]
     fn reload_warns_once_about_a_new_insecure_https_profile() {
-        const WARNING: &str = "WARN: upstream proxy TLS certificate verification is skipped";
+        const WARNING: &str = " WARN    upstream proxy TLS certificate verification is skipped";
         let gw = "[profiles.gw]\ntype = \"https\"\nhost = \"gw.example\"\nport = 443\n";
         let strict = format!("{BASE}{gw}");
         let insecure = format!("{strict}tls_insecure_skip_verify = true\n");
@@ -1327,7 +1322,7 @@ mod tests {
 
     #[test]
     fn reload_warns_once_about_a_new_inline_password() {
-        const WARNING: &str = "WARN: profiles.corp.password is set in clear text";
+        const WARNING: &str = " WARN    profiles.corp.password is set in clear text";
         let (r, path, cap) = reloader("inline-secret", BASE, &[]);
         let text = BASE.replace(
             "port = 3128\n",

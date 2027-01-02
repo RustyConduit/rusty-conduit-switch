@@ -205,7 +205,10 @@ mod tests {
         crate::router::Router::from_input(&cfg.routing_input()).unwrap();
         assert_eq!(cfg.routing.rules.len(), 2);
         assert_eq!(
-            cfg.profiles["work_proxy"].password.as_deref(),
+            cfg.profiles["work_proxy"]
+                .password
+                .as_ref()
+                .map(|p| p.expose()),
             Some("pa\"ss")
         );
         assert_eq!(cfg.routing.rules[0].name.as_deref(), Some("corp \"hosts\""));
