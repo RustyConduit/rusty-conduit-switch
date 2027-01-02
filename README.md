@@ -54,7 +54,12 @@ host_wildcard = ["*.internal.example"]
 target = ["bastion", "corp"]
 ```
 
-Check that a download was built by this repository's release workflow with `gh attestation verify <file> --repo RustyConduit/rusty-conduit-switch` (from v2.8.0 on).
+To check that a download (from v2.8.0 on) was built by this project's release workflow, which is shared from the engine repository:
+
+```sh
+gh attestation verify <file> --repo RustyConduit/rusty-conduit-switch \
+  --signer-repo RustyConduit/rusty-conduit-engine
+```
 
 Or generate `config.toml` from an AirSwitch / ZeroOmega backup, dry-run a route, and start with hot reload:
 
