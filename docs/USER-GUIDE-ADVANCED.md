@@ -70,7 +70,7 @@ environment variables accept `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`
 | `--mitm-insecure` | `RUSTY_CONDUIT_SWITCH_MITM_INSECURE` | `mitm.insecure` | `false` | No | **Unsafe** blind trust: skip upstream TLS certificate verification for ALL MITM targets; `--mitm-insecure=false` overrides a TOML `true`; takes precedence over `--mitm-insecure-host` |
 | `--socks-block-web` | `RUSTY_CONDUIT_SWITCH_SOCKS_BLOCK_WEB` | `socks_block_web` | `false` | No | Reject HTTP/HTTPS traffic over SOCKS4/4a/5 (works with or without MITM) |
 | `--error-page <PATH>` | `RUSTY_CONDUIT_SWITCH_ERROR_PAGE` | `error_page` | *(built-in page)* | No | HTML template for proxy-generated HTTP error pages (placeholders `{{status}}`, `{{reason}}`, `{{message}}`, `{{target}}`); upstream responses are never altered ([section 13](#13-custom-proxy-error-pages)) |
-| `--log-level <LEVEL>` | `RUSTY_CONDUIT_SWITCH_LOG_LEVEL` | `logging.level` | `INFO` | No | `QUIET`, `FATAL`, `ERROR`, `INFO`, `DEBUG`, `VERBOSE` |
+| `--log-level <LEVEL>` | `RUSTY_CONDUIT_SWITCH_LOG_LEVEL` | `logging.level` | `INFO` | No | `QUIET`, `FATAL`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `VERBOSE` |
 | `--log-format <FMT>` | `RUSTY_CONDUIT_SWITCH_LOG_FORMAT` | `logging.format` | `text` | No | Access/SOCKS log format: `text` (logfmt) or `json` (NDJSON) |
 | `--http-access-log <PATH>` | `RUSTY_CONDUIT_SWITCH_HTTP_ACCESS_LOG` | `logging.http_access_log` | *(none)* | No | Write HTTP/HTTPS access records to a file |
 | `--socks-log <PATH>` | `RUSTY_CONDUIT_SWITCH_SOCKS_LOG` | `logging.socks_log` | *(none)* | No | Write SOCKS connection records to a file |
@@ -149,7 +149,7 @@ curl -x http://127.0.0.1:3128 --proxy-user alice https://example.com/
 
 ### Protecting secrets
 
-Prefer files that only their owner can read (`chmod 600`). At startup and in `validate`, a `WARN:` line reports:
+Prefer files that only their owner can read (`chmod 600`). At startup and in `validate`, a `WARN` line reports:
 
 - a password or passphrase in clear text on the command line or in the TOML file (`auth.password`, `mitm.ca_passphrase`, a profile's `password`);
 - on Linux and macOS, a secret file that other users can access: `auth.password_file`, `mitm.ca_passphrase_file`, `mitm.ca_key`, `mitm.ca_p12`, a profile's `password_file`, and the `--config` file if it holds a secret itself.
@@ -656,8 +656,8 @@ rusty-conduit-switch --config config.toml --mitm-ca-cert ca.pem --mitm-ca-key ca
     targets (exact domain, `*.domain`, IP, or CIDR); every other target is still verified.
   - `--mitm-insecure` accepts any upstream cert for every target (blind trust). Use it only on
     isolated test networks: anyone on the path to the origin can impersonate it.
-  - While MITM is enabled, either mode logs a `WARN:` line at startup (at `ERROR`, so it
-    shows at `--log-level ERROR` too) and in `validate` output.
+  - While MITM is enabled, either mode logs a `WARN` line at startup (hidden at
+    `--log-level ERROR`), and `validate` prints it too.
 - Exclusions: a `CONNECT` whose target matches `--mitm-bypass-host <RULE>` (TOML
   `[mitm] bypass_hosts`; exact domain, `*.domain`, IP, or CIDR) or whose matched routing rule
   sets `bypass_mitm = true` is not intercepted. It gets an opaque tunnel through the routed
@@ -676,8 +676,8 @@ rusty-conduit-switch --config config.toml --mitm-ca-cert ca.pem --mitm-ca-key ca
 
 ## 10. Logging
 
-Diagnostics go to stderr. Six levels, from quietest to loudest: `QUIET` (nothing), `FATAL`,
-`ERROR`, `INFO` (default), `DEBUG`, `VERBOSE`.
+Diagnostics go to stderr. Seven levels, from quietest to loudest: `QUIET` (nothing), `FATAL`,
+`ERROR`, `WARN` (works, but less safe than it looks), `INFO` (default), `DEBUG`, `VERBOSE`.
 
 Access records (HTTP) and connection records (SOCKS) are appended to the files given by
 `--http-access-log` and `--socks-log`, and are also printed to stdout when the level is

@@ -7,8 +7,8 @@
 //! ([`socks`]) engines ([`server::EngineHandlers`]) over one shared
 //! [`server::RoutingState`] (compiled [`router`] + [`upstream`] dialers). The routing engine
 //! also backs `validate` and `test-route`. When a CA is configured, HTTPS `CONNECT`s are
-//! intercepted ([`mitm`], [`http::mitm_tunnel`]) and `--socks-block-web` installs
-//! the SOCKS web guard ([`socks::web_guard`]). With `--config`, the routing state is
+//! intercepted ([`mitm`], [`http::MitmInterceptor`]) and `--socks-block-web` installs
+//! the SOCKS web guard ([`socks::WebGuard`]). With `--config`, the routing state is
 //! hot-reloadable ([`reload`]): `SIGHUP` on Unix and, with `--watch-config`, a debounced
 //! file watcher re-validate the file and atomically swap the shared runtime snapshot.
 //! `import-airswitch` converts AirSwitch / ZeroOmega / SwitchyOmega `.bak` backups into a
@@ -23,11 +23,11 @@ pub use rusty_conduit_engine::cli_support::{fdlimit, preflight, shutdown_signal}
 // Extracted proxy engine (E1b): the routing/profile model and compiled snapshots
 // ([`routing`]), rule matching ([`router`]), upstream dialers ([`upstream`]), the
 // HTTP/HTTPS ([`http`]) and SOCKS4/4a/5 ([`socks`]) engines, HTTPS MITM ([`mitm`]),
-// listeners and multiplexing ([`server`], [`mux`]), destination filtering ([`filter`]),
+// listeners and multiplexing ([`server`]), destination filtering ([`filter`]),
 // socket helpers ([`net`]), and logging ([`logging`]) now live in `rusty-conduit-engine`
 // and are re-exported here so the integration tests keep using `rusty_conduit_switch::...`.
 pub use rusty_conduit_engine::{
-    filter, http, logging, mitm, mux, net, router, routing, server, socks, upstream,
+    filter, http, logging, mitm, net, router, routing, server, socks, upstream,
 };
 
 use std::io::Write;
@@ -73,12 +73,20 @@ pub fn log_startup(cfg: &Config, router: &Router, logger: &Logger) {
     for notice in all_notices(cfg, router) {
         logger.info(notice);
     }
-    // Unverified TLS must show even at `--log-level ERROR`.
     for warning in tls_warnings(cfg) {
-        logger.error(warning);
+        log_line(logger, &warning);
     }
     for warning in secret_warnings(cfg, true) {
-        logger.info(warning);
+        log_line(logger, &warning);
+    }
+}
+
+/// Log a line that `validate` prints: at `WARN`, without the prefix, when it starts with `WARN:`,
+/// otherwise at `INFO`.
+pub(crate) fn log_line(logger: &Logger, line: &str) {
+    match line.strip_prefix("WARN: ") {
+        Some(warning) => logger.warn(warning),
+        None => logger.info(line),
     }
 }
 
@@ -535,13 +543,9 @@ pub fn cmd_test_route(
         }
         (_, scheme, url) => (scheme, url),
     };
-    let req = RouteRequest {
-        inbound,
-        host: &parsed.host,
-        port: parsed.port,
-        scheme,
-        url,
-    };
+    let req = RouteRequest::new(inbound, &parsed.host, parsed.port)
+        .with_scheme(scheme)
+        .with_url(url);
     let shown = if parsed.host.contains(':') {
         format!("[{}]:{}", parsed.host, parsed.port)
     } else {
@@ -905,9 +909,9 @@ mod tests {
         Logger::with_writer(LogLevel::Quiet, Box::new(std::io::sink()))
     }
 
-    /// Unverified TLS is reported at every level that reports errors; exposed secrets are not.
+    /// Warnings have a level of their own, above `INFO` and below `ERROR`.
     #[test]
-    fn tls_warnings_show_at_log_level_error() {
+    fn tls_warnings_show_at_log_level_warn() {
         let mut gw = config::ProfileConfig::of_kind(config::ProfileType::Https);
         gw.host = Some("gw.example".into());
         gw.port = Some(443);
@@ -918,18 +922,23 @@ mod tests {
             profiles: [("gw".to_string(), gw)].into(),
             ..Config::default()
         };
-        let log = std::env::temp_dir().join(format!("rcs-lib-tls-{}.log", std::process::id()));
-        let file = std::fs::File::create(&log).unwrap();
-        log_startup(
-            &cfg,
-            &cfg.compile().unwrap(),
-            &Logger::with_writer(LogLevel::Error, Box::new(file)),
-        );
-        let text = std::fs::read_to_string(&log).unwrap();
-        std::fs::remove_file(log).ok();
+        let log_at = |level| {
+            let log = std::env::temp_dir().join(format!("rcs-lib-tls-{}.log", std::process::id()));
+            let file = std::fs::File::create(&log).unwrap();
+            log_startup(
+                &cfg,
+                &cfg.compile().unwrap(),
+                &Logger::with_writer(level, Box::new(file)),
+            );
+            let text = std::fs::read_to_string(&log).unwrap();
+            std::fs::remove_file(log).ok();
+            text
+        };
+        assert_eq!(log_at(LogLevel::Error), "");
+        let text = log_at(LogLevel::Warn);
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(
-            text.contains("ERROR   WARN: MITM blind-trust") && text.contains("gw"),
+            text.contains(" WARN    MITM blind-trust") && text.contains("gw"),
             "{text}"
         );
     }

@@ -210,7 +210,7 @@ fn full_backup_imports_to_valid_toml() {
     assert_eq!(corp.host.as_deref(), Some("10.0.0.2"));
     assert_eq!(corp.port, Some(3128));
     assert_eq!(corp.username.as_deref(), Some("alice"));
-    assert_eq!(corp.password.as_deref(), Some("hunter2"));
+    assert_eq!(corp.password.as_ref().map(|p| p.expose()), Some("hunter2"));
     assert_eq!(corp.bypass, ["127.0.0.1", "[::1]", "localhost", "*.local"]);
     assert_eq!(cfg.profiles["bastion"].kind, ProfileType::Socks5);
     assert_eq!(cfg.profiles["split"].kind, ProfileType::Composite);

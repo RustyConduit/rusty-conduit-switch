@@ -44,7 +44,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
 use rusty_conduit_switch::config::{CliInput, Config, FileConfig};
-use rusty_conduit_switch::http::mitm_tunnel::client_config_with_roots;
+use rusty_conduit_switch::http::client_config_with_roots;
 use rusty_conduit_switch::logging::{AccessLogConfig, AccessLogger, LogFormat, LogLevel, Logger};
 use rusty_conduit_switch::mitm::ca::CaMaterial;
 use rusty_conduit_switch::mitm::cache::CertCache;
