@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,6 +69,10 @@ pub const DEFAULT_HTTP_PORT: u16 = 3128;
 pub const DEFAULT_SOCKS_PORT: u16 = 1080;
 /// Default debounce window for config file change events.
 pub const DEFAULT_WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Accepted `--watch-debounce` values: shorter ones reload on every write of a save, longer ones
+/// look like a broken watcher.
+pub const WATCH_DEBOUNCE_RANGE: RangeInclusive<Duration> =
+    Duration::from_millis(10)..=Duration::from_secs(60);
 /// Default cap on concurrent client connections (`0` = unlimited).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 /// Default in-memory TTL for generated MITM leaf certificates.
@@ -267,12 +272,12 @@ pub struct CliArgs {
     )]
     pub watch_config: bool,
 
-    /// Debounce window for config file change events [default: 300ms]
+    /// Debounce window for config file change events, 10ms to 60s [default: 300ms]
     #[arg(
         long,
         value_name = "DURATION",
         env = "RUSTY_CONDUIT_SWITCH_WATCH_DEBOUNCE",
-        value_parser = humantime::parse_duration
+        value_parser = parse_watch_debounce
     )]
     pub watch_debounce: Option<Duration>,
 
@@ -838,7 +843,15 @@ impl Config {
         };
         let file_retries = file.tcp_keepalive_retries.or(table_retries);
         let file_connect = file_duration("connect_timeout", file.connect_timeout.as_deref())?;
-        let file_debounce = file_duration("watch_debounce", file.watch_debounce.as_deref())?;
+        let file_debounce = file
+            .watch_debounce
+            .as_deref()
+            .map(parse_watch_debounce)
+            .transpose()
+            .map_err(|message| ConfigError::InvalidFileValue {
+                key: "watch_debounce",
+                message,
+            })?;
         let logging = merge_logging(
             {
                 let mut logging_cli_values = LoggingCliValues::default();
@@ -1530,6 +1543,14 @@ impl Config {
             path(&self.config_path),
         )
     }
+}
+
+fn parse_watch_debounce(s: &str) -> Result<Duration, String> {
+    let value = humantime::parse_duration(s).map_err(|e| format!("{s:?}: {e}"))?;
+    if !WATCH_DEBOUNCE_RANGE.contains(&value) {
+        return Err(format!("{s:?}: must be between 10ms and 60s"));
+    }
+    Ok(value)
 }
 
 fn file_duration(key: &'static str, raw: Option<&str>) -> Result<Option<Duration>, ConfigError> {
@@ -2598,6 +2619,24 @@ target = "direct"
     }
 
     #[test]
+    fn watch_debounce_is_bounded() {
+        let _env = EnvGuard::new(&[]);
+        for ok in ["10ms", "300ms", "60s"] {
+            assert!(load(&["--watch-debounce", ok]).is_ok(), "{ok}");
+        }
+        for bad in ["0s", "9ms", "61s", "1h"] {
+            assert!(
+                CliInput::try_parse_from(["x", "--watch-debounce", bad]).is_err(),
+                "{bad}"
+            );
+            let path = temp_file(&format!("watch_debounce = \"{bad}\"\n"));
+            let err = load(&["--config", path.to_str().unwrap()]).unwrap_err();
+            assert!(err.to_string().contains("between 10ms and 60s"), "{err}");
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
     fn mitm_insecure_cli_flags() {
         let _env = EnvGuard::new(&[]);
         let cfg = load(&[]).unwrap();
@@ -2658,7 +2697,7 @@ target = "direct"
         assert_eq!(cfg.mitm_insecure_hosts, vec!["cli.example"]);
         let _ = fs::remove_file(&path);
 
-        // Blind trust is CLI/env OR file.
+        // The command line wins over the file, both ways.
         let path = temp_file("[mitm]\ninsecure = false\n");
         let p = path.to_str().unwrap();
         assert!(!load(&["--config", p]).unwrap().mitm_insecure);
@@ -2667,6 +2706,11 @@ target = "direct"
                 .unwrap()
                 .mitm_insecure
         );
+        let _ = fs::remove_file(&path);
+        let path = temp_file("[mitm]\ninsecure = true\n");
+        let p = path.to_str().unwrap();
+        let off = load(&["--config", p, "--mitm-insecure=false"]).unwrap();
+        assert!(!off.mitm_insecure);
         let _ = fs::remove_file(&path);
 
         let file = FileConfig::from_toml_str("[mitm]\n", Path::new("x.toml")).unwrap();

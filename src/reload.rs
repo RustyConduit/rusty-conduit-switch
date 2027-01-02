@@ -159,11 +159,10 @@ pub fn pin_non_reloadable(active: &Config, new: Config) -> Config {
     }
 }
 
-/// The startup warnings that a reload can change. Those about MITM settings cannot, but the
-/// config file may now hold a passphrase.
-fn reloadable_warnings(cfg: &Config) -> Vec<String> {
-    let mut out = cfg.upstream_tls_warnings();
-    out.extend(cfg.inline_secret_warnings());
+/// The startup warnings about exposed secrets, which a reload can change: the config file may now
+/// hold a passphrase.
+fn secret_warnings(cfg: &Config) -> Vec<String> {
+    let mut out = cfg.inline_secret_warnings();
     out.extend(cfg.secret_file_warnings());
     out
 }
@@ -324,7 +323,8 @@ impl Reloader {
                 self.shared.store(Arc::new(runtime));
                 // For example, a first blocklist file turns an allowlist into exceptions.
                 let known_notices = active.cfg.notices();
-                let known_warnings = reloadable_warnings(&active.cfg);
+                let known_tls = active.cfg.upstream_tls_warnings();
+                let known_secrets = secret_warnings(&active.cfg);
                 let same_lists = active.cfg.block_lists == next.cfg.block_lists;
                 *active = next;
                 if let Some(files) = &active.block_lists {
@@ -345,8 +345,14 @@ impl Reloader {
                         self.logger.info(notice);
                     }
                 }
-                for warning in reloadable_warnings(&active.cfg) {
-                    if !known_warnings.contains(&warning) {
+                // At ERROR, as at startup. MITM settings need a restart, so only profiles count.
+                for warning in active.cfg.upstream_tls_warnings() {
+                    if !known_tls.contains(&warning) {
+                        self.logger.error(warning);
+                    }
+                }
+                for warning in secret_warnings(&active.cfg) {
+                    if !known_secrets.contains(&warning) {
                         self.logger.info(warning);
                     }
                 }

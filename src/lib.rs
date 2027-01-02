@@ -73,17 +73,26 @@ pub fn log_startup(cfg: &Config, router: &Router, logger: &Logger) {
     for notice in all_notices(cfg, router) {
         logger.info(notice);
     }
-    for warning in warnings(cfg, true) {
+    // Unverified TLS must show even at `--log-level ERROR`.
+    for warning in tls_warnings(cfg) {
+        logger.error(warning);
+    }
+    for warning in secret_warnings(cfg, true) {
         logger.info(warning);
     }
 }
 
-/// The `WARN:` lines of startup and `validate`. `look_at_files` adds those about the permissions
-/// of secret files.
-fn warnings(cfg: &Config, look_at_files: bool) -> Vec<String> {
+/// The `WARN:` lines about TLS certificates that are not verified.
+fn tls_warnings(cfg: &Config) -> Vec<String> {
     let mut out = cfg.mitm_tls_warnings();
     out.extend(cfg.upstream_tls_warnings());
-    out.extend(cfg.inline_secret_warnings());
+    out
+}
+
+/// The `WARN:` lines about exposed secrets. `look_at_files` adds those about the permissions of
+/// secret files.
+fn secret_warnings(cfg: &Config, look_at_files: bool) -> Vec<String> {
+    let mut out = cfg.inline_secret_warnings();
     if look_at_files {
         out.extend(cfg.secret_file_warnings());
     }
@@ -431,7 +440,10 @@ pub fn cmd_validate(cli: CliInput, out: &mut dyn Write, err: &mut dyn Write) -> 
             for notice in notices {
                 let _ = writeln!(out, "{notice}");
             }
-            for warning in warnings(&cfg, !settings_only) {
+            let lines = tls_warnings(&cfg)
+                .into_iter()
+                .chain(secret_warnings(&cfg, !settings_only));
+            for warning in lines {
                 let _ = writeln!(out, "{warning}");
             }
             if !settings_only {
@@ -891,6 +903,35 @@ mod tests {
 
     fn quiet_logger() -> Logger {
         Logger::with_writer(LogLevel::Quiet, Box::new(std::io::sink()))
+    }
+
+    /// Unverified TLS is reported at every level that reports errors; exposed secrets are not.
+    #[test]
+    fn tls_warnings_show_at_log_level_error() {
+        let mut gw = config::ProfileConfig::of_kind(config::ProfileType::Https);
+        gw.host = Some("gw.example".into());
+        gw.port = Some(443);
+        gw.tls_insecure_skip_verify = true;
+        let cfg = Config {
+            mitm_ca_p12: Some("/ca.p12".into()),
+            mitm_insecure: true,
+            profiles: [("gw".to_string(), gw)].into(),
+            ..Config::default()
+        };
+        let log = std::env::temp_dir().join(format!("rcs-lib-tls-{}.log", std::process::id()));
+        let file = std::fs::File::create(&log).unwrap();
+        log_startup(
+            &cfg,
+            &cfg.compile().unwrap(),
+            &Logger::with_writer(LogLevel::Error, Box::new(file)),
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).ok();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.contains("ERROR   WARN: MITM blind-trust") && text.contains("gw"),
+            "{text}"
+        );
     }
 
     fn missing_error_page() -> std::path::PathBuf {
